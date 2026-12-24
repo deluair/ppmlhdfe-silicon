@@ -18,6 +18,7 @@ SYS_CLOSE = 6
 SYS_MUNMAP = 73
 SYS_MMAP = 197
 SYS_LSEEK = 199
+SYS_FSTAT64 = 339
 
 # mmap & open flags on macOS arm64
 PROT_READ = 1

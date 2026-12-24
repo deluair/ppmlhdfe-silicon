@@ -29,6 +29,8 @@ from silicon.runtime_helpers import (
     MAP_PRIVATE,
     PROT_READ,
     SYS_CLOSE,
+    SYS_EXIT,
+    SYS_FSTAT64,
     SYS_MMAP,
     SYS_MUNMAP,
     SYS_OPEN,
@@ -41,6 +43,8 @@ from silicon.runtime_helpers import (
 
 # Magic header "PPMLHF01" as little-endian uint64
 MAGIC_U64 = struct.unpack("<Q", b"PPMLHF01")[0]
+MAX_DIM = 1 << 28  # Overflow guard: N, G1, G2, G3, G_cl <= 268,435,456
+STAT64_SIZE_OFFSET = 96  # offsetof(struct stat, st_size) on macOS arm64
 
 # State control block placed at offset 0 of the mmap(MAP_ANON) workspace (held in X28).
 # Using mmap for STATE avoids emitting any `mov x*, sp` instruction.
@@ -132,6 +136,9 @@ S_INNER_TOL = 544
 S_LOG_LIK = 552
 S_COMPUTE_MS = 560
 S_POLISHED = 568
+S_CONVERGED = 576
+S_CG_FAILED = 584
+S_ETA_CLAMPED = 592
 
 # Paul Godfrey's Lanczos coefficients (g=7, n=9) for double-precision lgamma(z), z >= 1
 LANCZOS_COEFFS = [
@@ -173,7 +180,7 @@ def _emit_reserve_stack(asm: Arm64Asm, size_reg: int, slot_off: int) -> None:
 
 
 def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
-    """Parse argv[1], open+read(64)+mmap PPMLHF01 file, allocate anonymous RW workspace + STATE."""
+    """Parse argv[1], open+fstat64+read(64)+mmap PPMLHF01, validate bounds/finiteness, alloc STATE."""
     # Entry: X0 = argc, X1 = argv
     asm.cmp_imm(0, 2)
     asm.b_cond("ge", "_argc_ok")
@@ -194,8 +201,25 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.label("_open_ok")
     asm.mov(20, 0)  # x20 = fd
 
-    # Read 64-byte header onto stack (reserve STATE_SIZE+16; use SP+16 to avoid `mov x*, sp`)
-    asm.sub_imm(SP, SP, STATE_SIZE + 16)
+    # Reserve STATE_SIZE + 160 bytes on stack (640..783 holds macOS arm64 struct stat)
+    asm.sub_imm(SP, SP, STATE_SIZE + 160)
+
+    # SYS_fstat64(fd, SP + STATE_SIZE) to verify exact on-disk file length
+    asm.mov(0, 20)
+    asm.add_imm(1, SP, STATE_SIZE)
+    asm.movz(16, SYS_FSTAT64)
+    asm.svc(0x80)
+    asm.b_cond("cc", "_fstat_ok")
+    emit_exit(asm, 3)
+
+    asm.label("_fstat_ok")
+    asm.ldr(27, SP, STATE_SIZE + STAT64_SIZE_OFFSET)  # x27 = actual st_size
+    asm.cmp_imm(27, 64)
+    asm.b_cond("ge", "_stsz_ok")
+    emit_exit(asm, 3)
+
+    asm.label("_stsz_ok")
+    # Read 64-byte header onto stack at SP + 16 (avoids `mov x*, sp`)
     asm.mov(0, 20)
     asm.add_imm(1, SP, 16)
     asm.movz(2, 64)
@@ -214,7 +238,7 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.mov_imm64(1, MAGIC_U64)
     asm.cmp(0, 1)
     asm.b_cond("eq", "_magic_ok")
-    emit_exit(asm, 4)
+    asm.b("_stage0_exit4")
 
     asm.label("_magic_ok")
     # Unpack header: N, K, G1, G2, G3, G_cl
@@ -225,16 +249,20 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.ldr(25, SP, 56)  # x25 = G3 (0 for 2-way, >0 for 3-way)
     asm.ldr(26, SP, 64)  # x26 = G_cl
 
-    # Validate 1 <= K <= 16
-    asm.cbnz(22, "_k_nz")
-    emit_exit(asm, 4)
-    asm.label("_k_nz")
+    # Validate 1 <= K <= 16, N > 0, G1 > 0, G2 > 0, G_cl > 0, and overflow caps <= MAX_DIM
+    asm.cbz(19, "_stage0_exit4")
+    asm.cbz(22, "_stage0_exit4")
     asm.cmp_imm(22, 16)
-    asm.b_cond("ls", "_k_ok")
-    emit_exit(asm, 4)
-    asm.label("_k_ok")
+    asm.b_cond("hi", "_stage0_exit4")
+    asm.cbz(23, "_stage0_exit4")
+    asm.cbz(24, "_stage0_exit4")
+    asm.cbz(26, "_stage0_exit4")
+    asm.mov_imm64(9, MAX_DIM)
+    for reg in (19, 23, 24, 25, 26):
+        asm.cmp(reg, 9)
+        asm.b_cond("hi", "_stage0_exit4")
 
-    # Compute exact file_size = 64 + (K + 1) * N * 8 + (3 + (G3 > 0)) * N * 4
+    # Compute overflow-safe expected file_size = 64 + (K + 1) * N * 8 + (3 + (G3 > 0)) * N * 4
     asm.add_imm(1, 22, 1)
     asm.mul(1, 1, 19)
     asm.lsl_imm(1, 1, 3)  # (K+1)*N*8
@@ -246,7 +274,14 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.lsl_imm(2, 2, 2)  # (3 or 4)*N*4
     asm.add(1, 1, 2)
     asm.add_imm(1, 1, 64)
-    asm.mov(27, 1)  # x27 = file_size
+
+    # Verify actual on-disk st_size (x27) >= expected_size (x1)
+    asm.cmp(27, 1)
+    asm.b_cond("hs", "_file_len_ok")
+    emit_exit(asm, 3)
+
+    asm.label("_file_len_ok")
+    asm.mov(27, 1)  # x27 = expected file_size to map
 
     # SYS_mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0)
     asm.movz(0, 0)
@@ -391,7 +426,7 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.cmp(9, 10)
     asm.b_cond("ls", "_reloc_loop")
 
-    asm.add_imm(SP, SP, STATE_SIZE + 16)
+    asm.add_imm(SP, SP, STATE_SIZE + 160)
 
     # Compute input section pointers inside mapped file (x0 = file_ptr)
     _ld_s(asm, 0, S_FILE_PTR)
@@ -415,6 +450,59 @@ def _emit_stage0_open_and_alloc(asm: Arm64Asm) -> None:
     asm.label("_in_ptr_cl")
     _st_s(asm, 0, S_IN_CL)
 
+    # Validate y[i] finite & >= 0, FE indices < G_fe, CL index < G_cl, and X finite
+    _ld_s(asm, 0, S_IN_Y)
+    _ld_s(asm, 1, S_IN_FE1)
+    _ld_s(asm, 2, S_IN_FE2)
+    _ld_s(asm, 3, S_IN_FE3)
+    _ld_s(asm, 4, S_IN_CL)
+    asm.movz(5, 0)
+    asm.label("_s0_val_row")
+    asm.cmp(5, 19)
+    asm.b_cond("hs", "_s0_val_x_init")
+    asm.ldr_reg_lsl3(9, 0, 5)
+    asm.ubfx(10, 9, 52, 11)
+    asm.cmp_imm(10, 0x7FF)
+    asm.b_cond("eq", "_stage0_exit4")
+    asm.fmov_d_x(0, 9)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("lt", "_stage0_exit4")
+
+    asm.ldr_w_reg_lsl2(9, 1, 5)
+    asm.cmp(9, 23)
+    asm.b_cond("hs", "_stage0_exit4")
+    asm.ldr_w_reg_lsl2(9, 2, 5)
+    asm.cmp(9, 24)
+    asm.b_cond("hs", "_stage0_exit4")
+    asm.cbz(25, "_s0_val_cl")
+    asm.ldr_w_reg_lsl2(9, 3, 5)
+    asm.cmp(9, 25)
+    asm.b_cond("hs", "_stage0_exit4")
+    asm.label("_s0_val_cl")
+    asm.ldr_w_reg_lsl2(9, 4, 5)
+    asm.cmp(9, 26)
+    asm.b_cond("hs", "_stage0_exit4")
+    asm.add_imm(5, 5, 1)
+    asm.b("_s0_val_row")
+
+    asm.label("_s0_val_x_init")
+    _ld_s(asm, 0, S_IN_X)
+    asm.mul(1, 22, 19)  # K * N
+    asm.movz(5, 0)
+    asm.label("_s0_val_x")
+    asm.cmp(5, 1)
+    asm.b_cond("hs", "_s0_val_done")
+    asm.ldr_reg_lsl3(9, 0, 5)
+    asm.ubfx(10, 9, 52, 11)
+    asm.cmp_imm(10, 0x7FF)
+    asm.b_cond("eq", "_stage0_exit4")
+    asm.add_imm(5, 5, 1)
+    asm.b("_s0_val_x")
+
+    asm.label("_stage0_exit4")
+    emit_exit(asm, 4)
+
+    asm.label("_s0_val_done")
     # Record compute start hardware counter
     asm.mrs_cntvct_el0(0)
     _st_s(asm, 0, S_T_START)
@@ -611,7 +699,8 @@ def _emit_stage1_sep_singletons_compact(asm: Arm64Asm) -> None:
     asm.b("_s1_neff_loop")
 
     asm.label("_s1_neff_done")
-    asm.cbnz(9, "_s1_neff_ok")
+    asm.cmp_imm(9, 2)
+    asm.b_cond("hs", "_s1_neff_ok")
     emit_exit(asm, 6)
 
     asm.label("_s1_neff_ok")
@@ -740,6 +829,10 @@ def _emit_stage1_sep_singletons_compact(asm: Arm64Asm) -> None:
     asm.b("_s1_gcl_loop")
     asm.label("_s1_gcl_done")
     _st_s(asm, 9, S_GCL_ACT)
+    asm.cmp_imm(9, 2)
+    asm.b_cond("hs", "_s1_gcl_ok")
+    emit_exit(asm, 8)
+    asm.label("_s1_gcl_ok")
 
 
 def _emit_stage2_irls(asm: Arm64Asm) -> None:
@@ -783,6 +876,9 @@ def _emit_stage2_irls(asm: Arm64Asm) -> None:
     asm.movz(0, 0)
     _st_s(asm, 0, S_POLISHED)
     _st_s(asm, 0, S_MAP_SWEEPS)
+    _st_s(asm, 0, S_CONVERGED)
+    _st_s(asm, 0, S_CG_FAILED)
+    _st_s(asm, 0, S_ETA_CLAMPED)
 
     # ---------------- Main IRLS loop: iter (x27) = 1..100 ----------------
     asm.movz(27, 1)
@@ -925,14 +1021,26 @@ def _emit_stage2_irls(asm: Arm64Asm) -> None:
     _ld_s(asm, 3, S_Z_LAST)
     asm.str_d_reg_lsl3(2, 3, 27)
 
-    # Clamp ei to [-500, 500]
+    # Reject non-finite ei before clamping (NaN must never silently clamp to -500)
+    asm.fmov_x_d(3, 13)
+    asm.ubfx(3, 3, 52, 11)
+    asm.cmp_imm(3, 0x7FF)
+    asm.b_cond("eq", "_exit9")
+
+    # Clamp ei to [-500, 500] and record clamp hits (flags regressor-driven separation)
     asm.fcmp_d(13, 10)
     asm.b_cond("le", "_irls_e_lo")
     asm.fmov_d(13, 10)
+    _ld_s(asm, 3, S_ETA_CLAMPED)
+    asm.add_imm(3, 3, 1)
+    _st_s(asm, 3, S_ETA_CLAMPED)
     asm.label("_irls_e_lo")
     asm.fcmp_d(13, 11)
     asm.b_cond("ge", "_irls_e_ok")
     asm.fmov_d(13, 11)
+    _ld_s(asm, 3, S_ETA_CLAMPED)
+    asm.add_imm(3, 3, 1)
+    _st_s(asm, 3, S_ETA_CLAMPED)
     asm.label("_irls_e_ok")
     asm.str_d_reg_lsl3(13, 25, 27)
 
@@ -966,6 +1074,10 @@ def _emit_stage2_irls(asm: Arm64Asm) -> None:
     asm.fadd_d(2, 2, 1)
     asm.fsub_d(2, 2, 9)
     asm.fadd_d(2, 2, 2)  # * 2.0
+    asm.fmov_x_d(3, 2)
+    asm.ubfx(3, 3, 52, 11)
+    asm.cmp_imm(3, 0x7FF)
+    asm.b_cond("eq", "_exit9")
     asm.fcmp_d_zero(2)
     asm.b_cond("ge", "_irls_dev_pos")
     asm.fmov_d_x(2, XZR)
@@ -1014,7 +1126,10 @@ def _emit_stage2_irls(asm: Arm64Asm) -> None:
     _ld_s(asm, 1, S_POLISHED)
     asm.cbz(1, "_irls_set_polish")
     asm.fcmp_d(6, 7)
-    asm.b_cond("le", "_irls_break")
+    asm.b_cond("gt", "_irls_set_polish")
+    asm.movz(1, 1)
+    _st_s(asm, 1, S_CONVERGED)
+    asm.b("_irls_break")
 
     asm.label("_irls_set_polish")
     _st_sd(asm, 7, S_INNER_TOL)
@@ -1253,7 +1368,19 @@ def _emit_stage3_vce_and_ll(asm: Arm64Asm) -> None:
 
 
 def _emit_stage4_output_and_exit(asm: Arm64Asm) -> None:
-    """Print 17-digit KEY=VALUE stdout, unmap memory, and exit(0)."""
+    """Print 17-digit KEY=VALUE stdout, unmap memory, and exit with status code."""
+    # Reject non-finite LOG_LIK or DEVIANCE before reporting success
+    _ld_sd(asm, 0, S_LOG_LIK)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit9")
+    _ld_sd(asm, 0, S_DEVIANCE)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit9")
+
     u64_fields = [
         ("s_n_input", b"N_INPUT=", S_N),
         ("s_n_used", b"N_USED=", S_N_EFF),
@@ -1263,6 +1390,9 @@ def _emit_stage4_output_and_exit(asm: Arm64Asm) -> None:
         ("s_gcl_act", b"G_CL_ACTIVE=", S_GCL_ACT),
         ("s_irls", b"IRLS_ITERS=", S_IRLS_ITERS),
         ("s_sweeps", b"MAP_SWEEPS=", S_MAP_SWEEPS),
+        ("s_conv", b"CONVERGED=", S_CONVERGED),
+        ("s_cgfail", b"CG_FAILED=", S_CG_FAILED),
+        ("s_etaclp", b"ETA_CLAMPED=", S_ETA_CLAMPED),
     ]
     for lbl, text, slot in u64_fields:
         asm.add_rodata(lbl, text, align=4)
@@ -1297,7 +1427,24 @@ def _emit_stage4_output_and_exit(asm: Arm64Asm) -> None:
         asm.mov(3, 19)
         asm.bl("_print_vec_f64_17")
 
+    # Determine exit code: 0 ok, 9 non-convergence/CG failure, 10 eta-clamped (separation)
+    asm.movz(21, 0)
+    _ld_s(asm, 0, S_CONVERGED)
+    asm.cbnz(0, "_s4_chk_cg")
+    asm.movz(21, 9)
+    asm.b("_s4_unmap")
+    asm.label("_s4_chk_cg")
+    _ld_s(asm, 0, S_CG_FAILED)
+    asm.cbz(0, "_s4_chk_clamp")
+    asm.movz(21, 9)
+    asm.b("_s4_unmap")
+    asm.label("_s4_chk_clamp")
+    _ld_s(asm, 0, S_ETA_CLAMPED)
+    asm.cbz(0, "_s4_unmap")
+    asm.movz(21, 10)
+
     # Unmap file, then workspace (save ws_ptr/ws_size into x19/x20 before unmapping STATE!)
+    asm.label("_s4_unmap")
     _ld_s(asm, 19, S_WS_PTR)
     _ld_s(asm, 20, S_WS_SIZE)
     _ld_s(asm, 0, S_FILE_PTR)
@@ -1310,7 +1457,15 @@ def _emit_stage4_output_and_exit(asm: Arm64Asm) -> None:
     asm.movz(16, SYS_MUNMAP)
     asm.svc(0x80)
 
-    emit_exit(asm, 0)
+    asm.mov(0, 21)
+    asm.movz(16, SYS_EXIT)
+    asm.svc(0x80)
+
+    # Shared non-zero error exit pads
+    asm.label("_exit7")
+    emit_exit(asm, 7)
+    asm.label("_exit9")
+    emit_exit(asm, 9)
 
 
 def _emit_subroutines(asm: Arm64Asm) -> None:
@@ -1440,7 +1595,7 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
 
     # ------------------------------------------------------------------
     # _weighted_sweep(x0=v, x1=w, x2=fe, x3=N, x4=G, x5=gsum, x6=inv_w, d0=max_delta)
-    # 4-wide unrolled pointer-stepping + NEON zero/multiply/subtract.
+    # NEON 256-bit zeroing (STP Q) + 4x unrolled scalar pointer-stepping scatter/gather.
     # Leaf: updates d0 = max(d0, max_g |mean_g|); preserves x0-x6, x19-x28, d8-d15
     # ------------------------------------------------------------------
     asm.label("_weighted_sweep")
@@ -1652,6 +1807,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.mov(0, 24)
     asm.bl("_sym_map_sweep")
     asm.add_imm(25, 25, 1)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_cg_fail")
     asm.fcmp_d(0, 8)
     asm.b_cond("ge", "_cg_init_rp")
 
@@ -1684,6 +1843,14 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.b("_cg_init_loop")
 
     asm.label("_cg_tol2")
+    asm.fmov_x_d(9, 9)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_cg_fail")
+    asm.fmov_x_d(9, 10)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_cg_fail")
     asm.ldr_d_lit(0, "c_one")
     asm.fadd_d(10, 10, 0)     # v_norm2 + 1.0
     asm.fmul_d(0, 8, 8)       # tol^2
@@ -1702,7 +1869,7 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.movz(26, 0)
     asm.label("_cg_loop")
     asm.cmp_imm(26, 500)
-    asm.b_cond("hs", "_cg_done")
+    asm.b_cond("hs", "_cg_fail")
 
     # q = sym_map_sweep(copy(p))
     asm.mov(0, 24)
@@ -1720,10 +1887,14 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.mov(3, 20)  # N
     asm.bl("_cg_sub_wdot_neon")  # returns d0 = pq
 
-    # If pq <= 1e-30 * rs_old: break
+    # If pq non-finite or pq <= 1e-30 * rs_old: flag CG failure
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_cg_fail")
     asm.fmul_d(1, 11, 9)
     asm.fcmp_d(0, 1)
-    asm.b_cond("le", "_cg_done")
+    asm.b_cond("le", "_cg_fail")
 
     # alpha = rs_old / pq
     asm.fdiv_d(0, 9, 0)
@@ -1736,6 +1907,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.mov(5, 20)  # N
     asm.bl("_cg_axpy_wdot_neon")
     asm.fmov_d(12, 0)  # d12 = rs_new
+    asm.fmov_x_d(9, 12)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_cg_fail")
 
     # Check convergence: rs_new <= tol2
     asm.fcmp_d(12, 10)
@@ -1757,6 +1932,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
 
     asm.add_imm(26, 26, 1)
     asm.b("_cg_loop")
+
+    asm.label("_cg_fail")
+    asm.movz(0, 1)
+    _st_s(asm, 0, S_CG_FAILED)
 
     asm.label("_cg_done")
     asm.mov(0, 25)  # return sweeps
@@ -2044,17 +2223,18 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.add_imm(25, 25, 1)
     asm.b("_cx_a")
 
-    # Gauss-Jordan [XtWX | I_K] -> XtWX_inv
+    # Gauss-Jordan [XtWX | I_K] -> XtWX_inv with scale-aware pivot singularity check
     asm.label("_cx_gj")
     _ld_s(asm, 21, S_AUG)
     asm.lsl_imm(22, 20, 1)  # W = 2*K
     asm.ldr_d_lit(6, "c_one")
     asm.fmov_d_x(7, XZR)
+    asm.fmov_d_x(5, XZR)  # d5 = mat_scale = max |A[r, c]|
 
     asm.movz(0, 0)
     asm.label("_gj_fr")
     asm.cmp(0, 20)
-    asm.b_cond("hs", "_gj_col_init")
+    asm.b_cond("hs", "_gj_scale_chk")
     asm.movz(1, 0)
     asm.label("_gj_fc")
     asm.cmp(1, 20)
@@ -2062,6 +2242,15 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.mul(2, 0, 20)
     asm.add(2, 2, 1)
     asm.ldr_d_reg_lsl3(0, 23, 2)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit7")
+    asm.fabs_d(1, 0)
+    asm.fcmp_d(1, 5)
+    asm.b_cond("le", "_gj_ms_ok")
+    asm.fmov_d(5, 1)
+    asm.label("_gj_ms_ok")
     asm.mul(3, 0, 22)
     asm.add(3, 3, 1)
     asm.str_d_reg_lsl3(0, 21, 3)
@@ -2078,6 +2267,17 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.label("_gj_frn")
     asm.add_imm(0, 0, 1)
     asm.b("_gj_fr")
+
+    # Compute piv_tol in d5 = max(1e-30, 1e-12 * mat_scale); reject zero matrix
+    asm.label("_gj_scale_chk")
+    asm.fcmp_d_zero(5)
+    asm.b_cond("le", "_exit7")
+    asm.ldr_d_lit(0, "c_1e_12")
+    asm.fmul_d(5, 5, 0)
+    asm.ldr_d_lit(0, "c_1e_30")
+    asm.fcmp_d(5, 0)
+    asm.b_cond("ge", "_gj_col_init")
+    asm.fmov_d(5, 0)
 
     asm.label("_gj_col_init")
     asm.movz(25, 0)
@@ -2107,6 +2307,14 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.b("_gj_piv")
 
     asm.label("_gj_piv_d")
+    # Reject non-finite or near-singular pivot (< piv_tol)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit7")
+    asm.fcmp_d(0, 5)
+    asm.b_cond("lt", "_exit7")
+
     asm.cmp(26, 25)
     asm.b_cond("eq", "_gj_scale")
     asm.mul(3, 25, 22)
@@ -2184,6 +2392,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.add(2, 2, 20)
     asm.add(2, 2, 1)
     asm.ldr_d_reg_lsl3(0, 21, 2)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit7")
     asm.mul(3, 0, 20)
     asm.add(3, 3, 1)
     asm.str_d_reg_lsl3(0, 23, 3)
@@ -2260,6 +2472,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.add_imm(1, 1, 1)
     asm.b("_swo_bb")
     asm.label("_swo_bs")
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(9, 9, 52, 11)
+    asm.cmp_imm(9, 0x7FF)
+    asm.b_cond("eq", "_exit9")
     asm.str_d_reg_lsl3(0, 22, 0)
     asm.add_imm(0, 0, 1)
     asm.b("_swo_ba")
@@ -2354,6 +2570,11 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.b("_sw_dl")
     asm.label("_sw_dks")
     asm.fmul_d(1, 1, 0)
+    # Reject non-finite sandwich variance before zero-flooring (NaN must never become 0.0)
+    asm.fmov_x_d(10, 1)
+    asm.ubfx(10, 10, 52, 11)
+    asm.cmp_imm(10, 0x7FF)
+    asm.b_cond("eq", "_exit9")
     asm.fcmp_d_zero(1)
     asm.b_cond("ge", "_sw_sqrt")
     asm.fmov_d_x(1, XZR)
@@ -2366,7 +2587,7 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # ------------------------------------------------------------------
-    # _exp_f64(d0) -> d0 (zero-libm Cody-Waite + degree-11 Horner, < 1 ULP)
+    # _exp_f64(d0) -> d0 (zero-libm Cody-Waite + degree-13 Taylor Horner, <= 1.5 ULP)
     # Leaf: preserves x19-x28, d8-d15; clobbers x9-x11, d1-d6
     # ------------------------------------------------------------------
     asm.label("_exp_f64")
@@ -2379,10 +2600,10 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ldr_d_lit(4, "c_ln2_lo")
     asm.fmsub_d(3, 2, 4, 3)      # d3 = r = (x - k*ln2_hi) - k*ln2_lo
 
-    # Degree-11 Horner polynomial for exp(r)
+    # Degree-13 Taylor Horner polynomial for exp(r)
     asm.adr(10, "t_exp_poly")
-    asm.ldr_d(4, 10, 0)  # c11
-    for off in range(8, 12 * 8, 8):
+    asm.ldr_d(4, 10, 0)  # c13
+    for off in range(8, 14 * 8, 8):
         asm.ldr_d(5, 10, off)
         asm.fmadd_d(4, 4, 3, 5)
 
@@ -2394,7 +2615,7 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # ------------------------------------------------------------------
-    # _ln_f64(d0) -> d0 (zero-libm IEEE-754 bit split + degree-19 odd minimax, < 1 ULP)
+    # _ln_f64(d0) -> d0 (zero-libm IEEE-754 bit split + degree-19 odd Taylor, <= 3 ULP)
     # Leaf: preserves x19-x28, d8-d15; clobbers x9-x12, d1-d6
     # ------------------------------------------------------------------
     asm.label("_ln_f64")
@@ -2494,13 +2715,41 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # ------------------------------------------------------------------
-    # _print_f64_17(d0): exact 17-significant-digit scientific notation (%.16e)
-    # Zero libc, zero overflow for any finite FP64. Preserves x19-x28, d8-d15.
+    # _print_f64_17(d0): 17-significant-digit scientific notation (%.16e, <= 3 ULP).
+    # Zero libc; explicitly handles NaN, +Inf, -Inf, and any finite FP64.
+    # Preserves x19-x28, d8-d15.
     # ------------------------------------------------------------------
     asm.label("_print_f64_17")
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)
 
+    # Guard against NaN / +Inf / -Inf (exponent == 0x7FF)
+    asm.fmov_x_d(9, 0)
+    asm.ubfx(10, 9, 52, 11)
+    asm.cmp_imm(10, 0x7FF)
+    asm.b_cond("ne", "_pf17_finite")
+    asm.ubfx(11, 9, 0, 52)
+    asm.cbnz(11, "_pf17_nan")
+    asm.tbnz(9, 63, "_pf17_ninf")
+    asm.adr(1, "s_inf")
+    asm.movz(2, 3)
+    asm.b("_pf17_write_lit")
+    asm.label("_pf17_ninf")
+    asm.adr(1, "s_ninf")
+    asm.movz(2, 4)
+    asm.b("_pf17_write_lit")
+    asm.label("_pf17_nan")
+    asm.adr(1, "s_nan")
+    asm.movz(2, 3)
+    asm.label("_pf17_write_lit")
+    asm.movz(0, 1)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.add_imm(SP, SP, 64)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.label("_pf17_finite")
     # Check exact zero
     asm.fcmp_d_zero(0)
     asm.b_cond("ne", "_pf17_nz")
@@ -2770,11 +3019,11 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("c_sqrt2", math.sqrt(2.0))
     asm.add_f64_const("c_half_ln_2pi", 0.5 * math.log(2.0 * math.pi))
 
-    # Degree-11 exp(r) Taylor coefficients: c11, c10, ..., c1, c0
-    exp_poly = [1.0 / math.factorial(k) for k in range(11, -1, -1)]
+    # Degree-13 exp(r) Taylor coefficients: c13, c12, ..., c1, c0
+    exp_poly = [1.0 / math.factorial(k) for k in range(13, -1, -1)]
     asm.add_rodata("t_exp_poly", struct.pack(f"<{len(exp_poly)}d", *exp_poly), align=8)
 
-    # Odd minimax ln((1+s)/(1-s)) coefficients: 1/19, 1/17, ..., 1/3, 1
+    # Odd Taylor ln((1+s)/(1-s)) coefficients: 1/19, 1/17, ..., 1/3, 1
     ln_poly = [1.0 / k for k in range(19, 0, -2)]
     asm.add_rodata("t_ln_poly", struct.pack(f"<{len(ln_poly)}d", *ln_poly), align=8)
 
@@ -2789,6 +3038,9 @@ def _add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_rodata("t_pow10_neg", struct.pack("<9d", *pow10_neg), align=8)
 
     asm.add_rodata("s_zero_sci", b"0.0000000000000000e+00", align=4)
+    asm.add_rodata("s_nan", b"nan", align=4)
+    asm.add_rodata("s_inf", b"inf", align=4)
+    asm.add_rodata("s_ninf", b"-inf", align=4)
 
 
 def build_ppmlhdfe_kernel(out_path: pathlib.Path) -> dict:

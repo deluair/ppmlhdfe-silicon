@@ -14,8 +14,10 @@ MANIFEST_PATH = REPO_ROOT / "data" / "manifest.json"
 MAX_BINARY_BYTES = 65536  # 64 KiB budget
 ALLOWED_DYLIB = "/usr/lib/libSystem.B.dylib"
 
-# Generic absolute home-directory path-leak detector (no hardcoded private strings)
-HOME_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9_.-]+/|/home/[A-Za-z0-9_.-]+/)")
+# Generic absolute home-directory path-leak and personal-email detectors (built dynamically to avoid self-hits)
+HOME_PATH_RE = re.compile(r"(?:" + "/" + r"Users/[A-Za-z0-9_.-]+/|" + "/" + r"home/[A-Za-z0-9_.-]+/)")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+ALLOWED_EMAIL_DOMAINS = {"users.noreply.github.com", "example.com"}
 TEXT_SUFFIXES = {".py", ".c", ".h", ".sh", ".md", ".toml", ".json", ".txt"}
 
 
@@ -34,8 +36,22 @@ def test_binary_codesign_valid() -> None:
 def test_binary_zero_undefined_symbols_and_third_party_libs() -> None:
     assert BINARY.is_file(), f"Missing binary: {BINARY}"
     nm = subprocess.run(["nm", "-u", str(BINARY)], capture_output=True, text=True)
+    assert nm.returncode == 0, f"nm -u failed (rc={nm.returncode}): {nm.stderr.strip()}"
     undef = [line.strip() for line in nm.stdout.splitlines() if line.strip()]
     assert undef == [], f"Binary must have zero undefined external symbols, found: {undef}"
+
+    # Verify zero indirect symbol table stubs and zero indirect BLR calls in disassembly
+    ot_i = subprocess.run(["otool", "-Iv", str(BINARY)], capture_output=True, text=True, check=True)
+    stub_lines = [
+        line.strip()
+        for line in ot_i.stdout.splitlines()
+        if line.strip() and not line.strip().startswith(str(BINARY))
+    ]
+    assert stub_lines == [], f"Unexpected indirect symbol stubs: {stub_lines}"
+
+    ot_tv = subprocess.run(["otool", "-tv", str(BINARY)], capture_output=True, text=True, check=True)
+    blr_lines = [line for line in ot_tv.stdout.splitlines() if re.search(r"\bblr\b", line)]
+    assert blr_lines == [], f"Unexpected indirect BLR calls found: {blr_lines[:5]}"
 
     ot = subprocess.run(["otool", "-L", str(BINARY)], capture_output=True, text=True, check=True)
     lines = [line.strip() for line in ot.stdout.splitlines() if line.strip()]
@@ -56,7 +72,7 @@ def test_no_github_workflows_directory() -> None:
     assert not workflows_dir.exists(), f"Forbidden hosted CI directory exists: {workflows_dir}"
 
 
-def test_no_local_home_path_leaks() -> None:
+def test_no_local_home_path_or_email_leaks() -> None:
     skip_dirs = {".git", ".venv", "__pycache__", "build", ".pytest_cache", ".ruff_cache"}
     leaks: list[str] = []
     for path in REPO_ROOT.rglob("*"):
@@ -67,13 +83,15 @@ def test_no_local_home_path_leaks() -> None:
             continue
         if path.suffix not in TEXT_SUFFIXES:
             continue
-        if rel == pathlib.Path("tests/test_binary_hygiene.py"):
-            continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), 1):
             if HOME_PATH_RE.search(line):
-                leaks.append(f"{rel}:{lineno}: {line.strip()[:100]}")
-    assert leaks == [], "Local home path leak(s) detected:\n" + "\n".join(leaks)
+                leaks.append(f"path {rel}:{lineno}: {line.strip()[:100]}")
+            for m in EMAIL_RE.finditer(line):
+                domain = m.group(0).split("@", 1)[1].lower()
+                if domain not in ALLOWED_EMAIL_DOMAINS:
+                    leaks.append(f"email {rel}:{lineno}: {m.group(0)}")
+    assert leaks == [], "Local home path or personal email leak(s) detected:\n" + "\n".join(leaks)
 
 
 def test_manifest_sha256_receipts_match() -> None:

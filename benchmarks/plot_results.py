@@ -161,8 +161,8 @@ def main() -> None:
     fig.text(
         0.5,
         0.90,
-        "Verified to < 1e-10 relative error against live StataNow SE ppmlhdfe 2.3.3 "
-        "(zero compiler, zero libc, zero libm, direct XNU svc #0x80)",
+        "Verified to betas < 3e-13, SEs < 4e-9 rel. err. vs live StataNow SE ppmlhdfe 2.3.3 "
+        "(zero compiler, zero libc/libm calls, direct XNU svc #0x80)",
         ha="center",
         fontsize=9.3,
         color="#475569",

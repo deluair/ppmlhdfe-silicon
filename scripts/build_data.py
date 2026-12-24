@@ -2,10 +2,10 @@
 """Build real primary-source trade PPML-HDFE datasets in PPMLHF01 binary format + SHA-256 manifest.
 
 Datasets produced in `data/`:
-  1. gegravity_2006.bin       — USITC / Yotov et al. (2016) 2006 2-way structural gravity (N=900)
-  2. portwatch_ppml_80k.bin   — IMF PortWatch 2019-2026 daily maritime flows, 2-way FE + 2,606 zeros (N=80,332)
-  3. baci_gravity_3way.bin    — CEPII BACI 2022-2024 bilateral panel, 3-way gravity FE (52,206 FEs, N=152,550)
-  4. edge_separation_3way.bin — Deterministic 3-way FE separation (sep(fe)) + cascading singleton edge fixture
+  1. gegravity_2006.bin           — USITC / Yotov et al. (2016) 2006 2-way structural gravity (N=900)
+  2. portwatch_ppml_80k.bin       — IMF PortWatch 2019-2026 daily maritime flows, 2-way FE + 2,606 zeros (N=80,332)
+  3. itpde_2025_gravity_3way.bin  — USITC ITPD-E Release 2025 goods flows, 3-way gravity FE (49,932 FEs, N=225,691)
+  4. edge_separation_3way.bin     — Deterministic 3-way FE separation (sep(fe)) + cascading singleton edge fixture
 
 Optionally exports Stata `.dta` files to `--export-dta-dir` for live StataNow SE `ppmlhdfe 2.3.3` verification.
 """
@@ -126,6 +126,19 @@ def export_dta(
     return dta_path
 
 
+def _raw_file_receipt(path: pathlib.Path) -> dict:
+    """Return filename, size, and SHA-256 digest of a raw source file for provenance."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return {
+        "raw_filename": path.name,
+        "raw_size_bytes": path.stat().st_size,
+        "raw_sha256": h.hexdigest(),
+    }
+
+
 def _factorize_sorted(series: pd.Series) -> np.ndarray:
     codes, _ = pd.factorize(series, sort=True)
     return codes.astype(np.uint32)
@@ -160,6 +173,7 @@ def build_gegravity(dta_dir: pathlib.Path | None) -> dict:
     )
     meta["covariates"] = ["pta", "contiguity", "common_language", "lndist", "international"]
     meta["outcome"] = "trade (millions USD)"
+    meta["raw_provenance"] = _raw_file_receipt(GEGRAVITY_CSV)
     if dta_dir is not None:
         export_dta(dta_dir, "gegravity_2006", y, X, fe1, fe2, cl, fe3=None)
     return meta
@@ -198,6 +212,7 @@ def build_portwatch(dta_dir: pathlib.Path | None) -> dict:
         "ln1p_tanker",
     ]
     meta["outcome"] = "capacity_tons / 1e6 (million DWT)"
+    meta["raw_provenance"] = _raw_file_receipt(PORTWATCH_PARQUET)
     if dta_dir is not None:
         export_dta(dta_dir, "portwatch_ppml_80k", y, X, fe1, fe2, cl, fe3=None)
     return meta
@@ -237,6 +252,7 @@ def build_itpde_3way(dta_dir: pathlib.Path | None) -> dict:
     )
     meta["covariates"] = ["intl_2007", "intl_2011", "intl_2015", "intl_2019"]
     meta["outcome"] = "trade (millions USD, incl. domestic)"
+    meta["raw_provenance"] = _raw_file_receipt(ITPDE_PARQUET)
     if dta_dir is not None:
         export_dta(dta_dir, "itpde_2025_gravity_3way", y, X, fe1, fe2, cl, fe3=fe3)
     return meta
@@ -337,16 +353,24 @@ def main() -> None:
     ]
 
     manifest_path = DATA_DIR / "manifest.json"
-    existing = {}
+    existing: dict[str, tuple[str, dict]] = {}
     if manifest_path.is_file():
         old = json.loads(manifest_path.read_text(encoding="utf-8"))
         for item in old.get("files", []):
-            if "reference_stata_ppmlhdfe" in item:
-                existing[item["file"]] = item["reference_stata_ppmlhdfe"]
+            if "reference_stata_ppmlhdfe" in item and "sha256" in item:
+                existing[item["file"]] = (item["sha256"], item["reference_stata_ppmlhdfe"])
 
     for item in entries:
         if item["file"] in existing:
-            item["reference_stata_ppmlhdfe"] = existing[item["file"]]
+            old_sha, old_ref = existing[item["file"]]
+            if item["sha256"] == old_sha:
+                item["reference_stata_ppmlhdfe"] = old_ref
+            else:
+                print(
+                    f"WARNING: {item['file']} SHA-256 changed ({old_sha[:12]} -> {item['sha256'][:12]}); "
+                    "dropping stale reference_stata_ppmlhdfe — re-run Stata verification.",
+                    file=sys.stderr,
+                )
 
     manifest = {
         "format": "PPMLHF01",

@@ -5,7 +5,7 @@
  * structural gravity PPML-HDFE algorithm as `silicon/kernel_ppmlhdfe.py`:
  *   1. Exact iterative sep(fe) all-zero cell pruning + cascading singleton dropping
  *   2. IRLS Poisson PML with warm-started Z, loose-to-tight inner tolerance,
- *      and weighted symmetric MAP with Steffensen/Aitken acceleration
+ *      and weighted symmetric Conjugate Gradient (`accelerate(cg)`)
  *   3. Weighted Gram matrix (X'WX), partial-pivot Gauss-Jordan, exact ppmlhdfe
  *      vce_asymptotic HC1 & CRV1 clustered SEs, and exact Poisson log-likelihood
  *   4. 17-significant-digit scientific stdout (%.16e) + hardware CNTVCT_EL0 timing
@@ -23,6 +23,7 @@
 
 #define MAGIC_U64 0x313046484C4D5050ULL /* "PPMLHF01" */
 #define MAX_K 16
+#define MAX_DIM (1ULL << 28)
 #define MAX_IRLS_ITERS 100
 #define MAX_MAP_ITERS 500
 #define OUTER_TOL 1e-11
@@ -142,12 +143,17 @@ static uint64_t demean_column_cg(
     double *restrict r,
     double *restrict p,
     double *restrict q,
-    double tol
+    double tol,
+    int *cg_failed
 ) {
     /* Initial sweep: q = T(v) */
     memcpy(q, v, N * sizeof(double));
     double md = sym_map_sweep(q, w, fe1, fe2, fe3, N, G1, G2, G3, gsum, inv_w1, inv_w2, inv_w3);
     uint64_t sweeps = 1;
+    if (!isfinite(md)) {
+        *cg_failed = 1;
+        return sweeps;
+    }
     if (md < tol) {
         memcpy(v, q, N * sizeof(double));
         return sweeps;
@@ -163,12 +169,17 @@ static uint64_t demean_column_cg(
         rs_old += wi * ri * ri;
         v_norm2 += wi * v[i] * v[i];
     }
+    if (!isfinite(rs_old) || !isfinite(v_norm2)) {
+        *cg_failed = 1;
+        return sweeps;
+    }
     double tol2 = tol * tol * (v_norm2 + 1.0);
     if (rs_old <= tol2) {
         memcpy(v, q, N * sizeof(double));
         return sweeps;
     }
 
+    int converged = 0;
     for (uint64_t it = 0; it < MAX_MAP_ITERS; it++) {
         /* q = T(p), then q = p - T(p) = (I - T) p */
         memcpy(q, p, N * sizeof(double));
@@ -181,7 +192,10 @@ static uint64_t demean_column_cg(
             q[i] = qi;
             pq += w[i] * p[i] * qi;
         }
-        if (pq <= 1e-30 * rs_old) break;
+        if (!isfinite(pq) || pq <= 1e-30 * rs_old) {
+            *cg_failed = 1;
+            break;
+        }
 
         double alpha = rs_old / pq;
         double rs_new = 0.0;
@@ -191,10 +205,15 @@ static uint64_t demean_column_cg(
             r[i] = ri;
             rs_new += w[i] * ri * ri;
         }
+        if (!isfinite(rs_new)) {
+            *cg_failed = 1;
+            break;
+        }
 
         if (rs_new <= tol2) {
             sym_map_sweep(v, w, fe1, fe2, fe3, N, G1, G2, G3, gsum, inv_w1, inv_w2, inv_w3);
             sweeps++;
+            converged = 1;
             break;
         }
 
@@ -204,19 +223,28 @@ static uint64_t demean_column_cg(
         }
         rs_old = rs_new;
     }
+    if (!converged) *cg_failed = 1;
     return sweeps;
 }
 
-/* Partial-pivot Gauss-Jordan inversion: A (K x K) -> A_inv (K x K). */
+/* Partial-pivot Gauss-Jordan inversion with scale-aware singularity check: A (K x K) -> A_inv. */
 static int gauss_jordan_inv(const double *A, double *A_inv, uint64_t K) {
     double aug[MAX_K * 2 * MAX_K];
     uint64_t W = 2 * K;
+    double mat_scale = 0.0;
     for (uint64_t r = 0; r < K; r++) {
         for (uint64_t c = 0; c < K; c++) {
-            aug[r * W + c] = A[r * K + c];
+            double val = A[r * K + c];
+            if (!isfinite(val)) return -1;
+            double av = fabs(val);
+            if (av > mat_scale) mat_scale = av;
+            aug[r * W + c] = val;
             aug[r * W + K + c] = (r == c) ? 1.0 : 0.0;
         }
     }
+    if (!isfinite(mat_scale) || mat_scale <= 0.0) return -1;
+    double piv_tol = fmax(1e-30, 1e-12 * mat_scale);
+
     for (uint64_t col = 0; col < K; col++) {
         uint64_t piv = col;
         double maxv = fabs(aug[col * W + col]);
@@ -227,7 +255,7 @@ static int gauss_jordan_inv(const double *A, double *A_inv, uint64_t K) {
                 piv = r;
             }
         }
-        if (maxv < 1e-30) return -1;
+        if (!isfinite(maxv) || maxv < piv_tol) return -1;
         if (piv != col) {
             for (uint64_t j = 0; j < W; j++) {
                 double tmp = aug[col * W + j];
@@ -249,13 +277,15 @@ static int gauss_jordan_inv(const double *A, double *A_inv, uint64_t K) {
     }
     for (uint64_t r = 0; r < K; r++) {
         for (uint64_t c = 0; c < K; c++) {
-            A_inv[r * K + c] = aug[r * W + K + c];
+            double outv = aug[r * W + K + c];
+            if (!isfinite(outv)) return -1;
+            A_inv[r * K + c] = outv;
         }
     }
     return 0;
 }
 
-static void sandwich_diag(
+static int sandwich_diag(
     const double *bread,
     const double *meat,
     double *out_se,
@@ -269,6 +299,7 @@ static void sandwich_diag(
             for (uint64_t l = 0; l < K; l++) {
                 s += bread[i * K + l] * meat[l * K + j];
             }
+            if (!isfinite(s)) return -1;
             tmp[i * K + j] = s;
         }
     }
@@ -277,8 +308,11 @@ static void sandwich_diag(
         for (uint64_t l = 0; l < K; l++) {
             s += tmp[k * K + l] * bread[l * K + k];
         }
-        out_se[k] = sqrt(fmax(0.0, scale * s));
+        double var_k = scale * s;
+        if (!isfinite(var_k)) return -1;
+        out_se[k] = sqrt(fmax(0.0, var_k));
     }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -300,7 +334,10 @@ int main(int argc, char **argv) {
     if (mapped == MAP_FAILED) return 3;
 
     const PpmlHeader *hdr = (const PpmlHeader *)mapped;
-    if (hdr->magic != MAGIC_U64 || hdr->K == 0 || hdr->K > MAX_K) {
+    if (hdr->magic != MAGIC_U64 || hdr->N == 0 || hdr->K == 0 || hdr->K > MAX_K ||
+        hdr->G1 == 0 || hdr->G2 == 0 || hdr->G_cl == 0 ||
+        hdr->N > MAX_DIM || hdr->G1 > MAX_DIM || hdr->G2 > MAX_DIM ||
+        hdr->G3 > MAX_DIM || hdr->G_cl > MAX_DIM) {
         munmap(mapped, file_size);
         return 4;
     }
@@ -312,6 +349,16 @@ int main(int argc, char **argv) {
     const uint64_t G3 = hdr->G3;
     const uint64_t G_cl = hdr->G_cl;
 
+    uint64_t n_u32_cols = (G3 > 0) ? 4ULL : 3ULL;
+    uint64_t expected_size =
+        sizeof(PpmlHeader) + (K + 1ULL) * N * sizeof(double) + n_u32_cols * N * sizeof(uint32_t);
+    if ((uint64_t)file_size < expected_size) {
+        fprintf(stderr, "ERROR: File truncated (%zu < %llu bytes)\n",
+                file_size, (unsigned long long)expected_size);
+        munmap(mapped, file_size);
+        return 3;
+    }
+
     const uint8_t *base = (const uint8_t *)mapped + sizeof(PpmlHeader);
     const double *in_y = (const double *)base;
     const double *in_X = in_y + N;
@@ -320,18 +367,70 @@ int main(int argc, char **argv) {
     const uint32_t *in_fe3 = (G3 > 0) ? (in_fe2 + N) : NULL;
     const uint32_t *in_cl = (G3 > 0) ? (in_fe3 + N) : (in_fe2 + N);
 
+    /* Validate all outcomes, covariates, FE indices, and cluster indices before compute */
+    for (uint64_t i = 0; i < N; i++) {
+        if (!isfinite(in_y[i]) || in_y[i] < 0.0 ||
+            in_fe1[i] >= G1 || in_fe2[i] >= G2 ||
+            (G3 > 0 && in_fe3[i] >= G3) || in_cl[i] >= G_cl) {
+            fprintf(stderr, "ERROR: Invalid input data or out-of-bounds index at row %llu\n",
+                    (unsigned long long)i);
+            munmap(mapped, file_size);
+            return 4;
+        }
+    }
+    for (uint64_t idx = 0; idx < K * N; idx++) {
+        if (!isfinite(in_X[idx])) {
+            fprintf(stderr, "ERROR: Non-finite covariate value\n");
+            munmap(mapped, file_size);
+            return 4;
+        }
+    }
+
+    /* Pre-allocate all workspaces BEFORE compute timer (matches ARM64 Stage 0 boundary) */
+    uint64_t N_pad = (N + 1ULL) & ~1ULL;
+    uint64_t G_max = G1 > G2 ? G1 : G2;
+    if (G3 > G_max) G_max = G3;
+
+    uint8_t *active = (uint8_t *)malloc(N);
+    uint32_t *cnt1 = (uint32_t *)malloc(G1 * sizeof(uint32_t));
+    uint32_t *cnt2 = (uint32_t *)malloc(G2 * sizeof(uint32_t));
+    uint32_t *cnt3 = (G3 > 0) ? (uint32_t *)malloc(G3 * sizeof(uint32_t)) : NULL;
+    double *sumy1 = (double *)malloc(G1 * sizeof(double));
+    double *sumy2 = (double *)malloc(G2 * sizeof(double));
+    double *sumy3 = (G3 > 0) ? (double *)malloc(G3 * sizeof(double)) : NULL;
+    double *y_eff = (double *)malloc(N_pad * sizeof(double));
+    double *X_eff = (double *)malloc(K * N_pad * sizeof(double));
+    double *Z = (double *)malloc((K + 1) * N_pad * sizeof(double));
+    uint32_t *fe1_eff = (uint32_t *)malloc(N * sizeof(uint32_t));
+    uint32_t *fe2_eff = (uint32_t *)malloc(N * sizeof(uint32_t));
+    uint32_t *fe3_eff = (G3 > 0) ? (uint32_t *)malloc(N * sizeof(uint32_t)) : NULL;
+    uint32_t *cl_eff = (uint32_t *)malloc(N * sizeof(uint32_t));
+    uint32_t *cnt_cl = (uint32_t *)malloc(G_cl * sizeof(uint32_t));
+    double *mu = (double *)malloc(N_pad * sizeof(double));
+    double *eta = (double *)malloc(N_pad * sizeof(double));
+    double *z = (double *)malloc(N_pad * sizeof(double));
+    double *z_last = (double *)malloc(N_pad * sizeof(double));
+    double *v0 = (double *)malloc(N_pad * sizeof(double));
+    double *d1 = (double *)malloc(N_pad * sizeof(double));
+    double *q_cg = (double *)malloc(N_pad * sizeof(double));
+    double *gsum = (double *)malloc(G_max * sizeof(double));
+    double *inv_w1 = (double *)malloc(G1 * sizeof(double));
+    double *inv_w2 = (double *)malloc(G2 * sizeof(double));
+    double *inv_w3 = (G3 > 0) ? (double *)malloc(G3 * sizeof(double)) : NULL;
+    double *U = (double *)malloc(G_cl * K * sizeof(double));
+
+    if (!active || !cnt1 || !cnt2 || (G3 > 0 && !cnt3) || !sumy1 || !sumy2 ||
+        (G3 > 0 && !sumy3) || !y_eff || !X_eff || !Z || !fe1_eff || !fe2_eff ||
+        (G3 > 0 && !fe3_eff) || !cl_eff || !cnt_cl || !mu || !eta || !z || !z_last ||
+        !v0 || !d1 || !q_cg || !gsum || !inv_w1 || !inv_w2 || (G3 > 0 && !inv_w3) || !U) {
+        munmap(mapped, file_size);
+        return 5;
+    }
+
     uint64_t t_start = read_cntvct();
 
     /* ---------------- Stage 1: Exact sep(fe) + Cascading Singletons ---------------- */
-    uint8_t *active = (uint8_t *)malloc(N);
     memset(active, 1, N);
-
-    uint32_t *cnt1 = (uint32_t *)calloc(G1, sizeof(uint32_t));
-    uint32_t *cnt2 = (uint32_t *)calloc(G2, sizeof(uint32_t));
-    uint32_t *cnt3 = (G3 > 0) ? (uint32_t *)calloc(G3, sizeof(uint32_t)) : NULL;
-    double *sumy1 = (double *)calloc(G1, sizeof(double));
-    double *sumy2 = (double *)calloc(G2, sizeof(double));
-    double *sumy3 = (G3 > 0) ? (double *)calloc(G3, sizeof(double)) : NULL;
 
     uint64_t n_dropped_sep = 0;
     uint64_t n_dropped_sing = 0;
@@ -389,18 +488,15 @@ int main(int argc, char **argv) {
 
     uint64_t N_eff = 0;
     for (uint64_t i = 0; i < N; i++) N_eff += active[i];
-    if (N_eff == 0) return 6;
+    if (N_eff <= 1) {
+        fprintf(stderr, "ERROR: Insufficient active observations (N_eff=%llu)\n",
+                (unsigned long long)N_eff);
+        return 6;
+    }
     uint64_t N_stride = (N_eff + 1ULL) & ~1ULL;
 
-    /* Compact surviving rows */
-    double *y_eff = (double *)malloc(N_stride * sizeof(double));
-    double *X_eff = (double *)malloc(K * N_stride * sizeof(double));
-    double *Z = (double *)malloc((K + 1) * N_stride * sizeof(double));
-    uint32_t *fe1_eff = (uint32_t *)malloc(N_eff * sizeof(uint32_t));
-    uint32_t *fe2_eff = (uint32_t *)malloc(N_eff * sizeof(uint32_t));
-    uint32_t *fe3_eff = (G3 > 0) ? (uint32_t *)malloc(N_eff * sizeof(uint32_t)) : NULL;
-    uint32_t *cl_eff = (uint32_t *)malloc(N_eff * sizeof(uint32_t));
-    uint32_t *cnt_cl = (uint32_t *)calloc(G_cl, sizeof(uint32_t));
+    /* Compact surviving rows into pre-allocated buffers */
+    memset(cnt_cl, 0, G_cl * sizeof(uint32_t));
 
     double sum_y = 0.0;
     double sum_y_log_y = 0.0;
@@ -437,22 +533,14 @@ int main(int argc, char **argv) {
     for (uint64_t g = 0; g < G_cl; g++) {
         if (cnt_cl[g] > 0) G_cl_act++;
     }
+    if (G_cl_act <= 1) {
+        fprintf(stderr, "ERROR: Single or zero active clusters (G_cl_act=%llu)\n",
+                (unsigned long long)G_cl_act);
+        return 8;
+    }
 
     /* ---------------- Stage 2: IRLS Poisson PML ---------------- */
-    double *mu = (double *)malloc(N_stride * sizeof(double));
-    double *eta = (double *)malloc(N_stride * sizeof(double));
-    double *z = (double *)malloc(N_stride * sizeof(double));
-    double *z_last = (double *)calloc(N_stride, sizeof(double));
-    double *v0 = (double *)malloc(N_stride * sizeof(double));
-    double *d1 = (double *)malloc(N_stride * sizeof(double));
-    double *q_cg = (double *)malloc(N_stride * sizeof(double));
-
-    uint64_t G_max = G1 > G2 ? G1 : G2;
-    if (G3 > G_max) G_max = G3;
-    double *gsum = (double *)malloc(G_max * sizeof(double));
-    double *inv_w1 = (double *)malloc(G1 * sizeof(double));
-    double *inv_w2 = (double *)malloc(G2 * sizeof(double));
-    double *inv_w3 = (G3 > 0) ? (double *)malloc(G3 * sizeof(double)) : NULL;
+    memset(z_last, 0, N_stride * sizeof(double));
 
     double y_mean = sum_y / (double)N_eff;
     for (uint64_t i = 0; i < N_eff; i++) {
@@ -474,6 +562,9 @@ int main(int argc, char **argv) {
     uint64_t irls_iters = 0;
     uint64_t map_sweeps_total = 0;
     int polished = 0;
+    int irls_converged = 0;
+    int any_cg_failed = 0;
+    uint64_t eta_clamped_count = 0;
 
     for (uint64_t iter = 1; iter <= MAX_IRLS_ITERS; iter++) {
         irls_iters = iter;
@@ -512,6 +603,7 @@ int main(int argc, char **argv) {
 
         /* Weighted symmetric Conjugate Gradient (CG) on all K + 1 columns */
         for (uint64_t c = 0; c <= K; c++) {
+            int cg_fail = 0;
             map_sweeps_total += demean_column_cg(
                 Z + c * N_stride,
                 mu,
@@ -529,8 +621,10 @@ int main(int argc, char **argv) {
                 v0,
                 d1,
                 q_cg,
-                inner_tol
+                inner_tol,
+                &cg_fail
             );
+            if (cg_fail) any_cg_failed = 1;
         }
 
         /* Weighted Gram matrix XtWX and XtWz */
@@ -561,6 +655,10 @@ int main(int argc, char **argv) {
             for (uint64_t b = 0; b < K; b++) {
                 s += XtWX_inv[a * K + b] * XtWz[b];
             }
+            if (!isfinite(s)) {
+                fprintf(stderr, "ERROR: Non-finite beta at iter %llu\n", (unsigned long long)iter);
+                return 9;
+            }
             beta[a] = s;
         }
 
@@ -574,8 +672,18 @@ int main(int argc, char **argv) {
             }
             double resid = Z[i] - yhat;
             double ei = z[i] - resid;
-            if (ei > 500.0) ei = 500.0;
-            if (ei < -500.0) ei = -500.0;
+            if (!isfinite(ei)) {
+                fprintf(stderr, "ERROR: Non-finite eta at iter %llu\n", (unsigned long long)iter);
+                return 9;
+            }
+            if (ei > 500.0) {
+                ei = 500.0;
+                eta_clamped_count++;
+            }
+            if (ei < -500.0) {
+                ei = -500.0;
+                eta_clamped_count++;
+            }
             eta[i] = ei;
             double mi = exp(ei);
             if (mi < 2.220446049250313e-14) mi = 2.220446049250313e-14;
@@ -587,6 +695,10 @@ int main(int argc, char **argv) {
         }
 
         deviance = 2.0 * (sum_mu - sum_y + sum_y_log_y - sum_y_eta);
+        if (!isfinite(deviance)) {
+            fprintf(stderr, "ERROR: Non-finite deviance at iter %llu\n", (unsigned long long)iter);
+            return 9;
+        }
         if (deviance < 0.0) deviance = 0.0;
 
         if (iter > 1) {
@@ -598,6 +710,7 @@ int main(int argc, char **argv) {
             double next_tol = fmax(TARGET_INNER_TOL, fmin(inner_tol, 0.1 * eps));
             if (eps < OUTER_TOL) {
                 if (inner_tol <= TARGET_INNER_TOL && polished) {
+                    irls_converged = 1;
                     break;
                 }
                 inner_tol = TARGET_INNER_TOL;
@@ -625,6 +738,7 @@ int main(int argc, char **argv) {
     for (uint64_t g = 0; g < G3; g++) inv_w3[g] = (inv_w3[g] > 0.0) ? (1.0 / inv_w3[g]) : 0.0;
 
     for (uint64_t k = 0; k < K; k++) {
+        int cg_fail = 0;
         map_sweeps_total += demean_column_cg(
             Z + (k + 1) * N_stride,
             mu,
@@ -642,8 +756,10 @@ int main(int argc, char **argv) {
             v0,
             d1,
             q_cg,
-            TARGET_INNER_TOL
+            TARGET_INNER_TOL,
+            &cg_fail
         );
+        if (cg_fail) any_cg_failed = 1;
     }
 
     for (uint64_t a = 0; a < K; a++) {
@@ -658,13 +774,16 @@ int main(int argc, char **argv) {
             XtWX[b * K + a] = s;
         }
     }
-    gauss_jordan_inv(XtWX, XtWX_inv, K);
+    if (gauss_jordan_inv(XtWX, XtWX_inv, K) != 0) {
+        fprintf(stderr, "ERROR: Singular final XtWX bread matrix\n");
+        return 7;
+    }
 
     double meat_hc1[MAX_K * MAX_K];
     double meat_cl[MAX_K * MAX_K];
     memset(meat_hc1, 0, sizeof(meat_hc1));
     memset(meat_cl, 0, sizeof(meat_cl));
-    double *U = (double *)calloc(G_cl * K, sizeof(double));
+    memset(U, 0, G_cl * K * sizeof(double));
 
     double log_lik = -sum_lgamma_y1;
     double ex_tmp[MAX_K];
@@ -713,8 +832,12 @@ int main(int argc, char **argv) {
     double se_hc1[MAX_K], se_crv1[MAX_K];
     double scale_hc1 = (double)N_eff / (double)(N_eff - 1);
     double scale_cl = (double)G_cl_act / (double)(G_cl_act - 1);
-    sandwich_diag(XtWX_inv, meat_hc1, se_hc1, K, scale_hc1);
-    sandwich_diag(XtWX_inv, meat_cl, se_crv1, K, scale_cl);
+    if (sandwich_diag(XtWX_inv, meat_hc1, se_hc1, K, scale_hc1) != 0 ||
+        sandwich_diag(XtWX_inv, meat_cl, se_crv1, K, scale_cl) != 0 ||
+        !isfinite(log_lik) || !isfinite(deviance)) {
+        fprintf(stderr, "ERROR: Non-finite variance or likelihood output\n");
+        return 9;
+    }
 
     uint64_t t_end = read_cntvct();
     uint64_t freq = read_cntfrq();
@@ -728,6 +851,9 @@ int main(int argc, char **argv) {
     printf("G_CL_ACTIVE=%llu\n", (unsigned long long)G_cl_act);
     printf("IRLS_ITERS=%llu\n", (unsigned long long)irls_iters);
     printf("MAP_SWEEPS=%llu\n", (unsigned long long)map_sweeps_total);
+    printf("CONVERGED=%d\n", irls_converged);
+    printf("CG_FAILED=%d\n", any_cg_failed);
+    printf("ETA_CLAMPED=%llu\n", (unsigned long long)eta_clamped_count);
     printf("LOG_LIK=%.16e\n", log_lik);
     printf("DEVIANCE=%.16e\n", deviance);
     printf("COMPUTE_MS=%.16e\n", compute_ms);
@@ -739,6 +865,17 @@ int main(int argc, char **argv) {
     }
     for (uint64_t k = 0; k < K; k++) {
         printf("SE_HC1_%llu=%.16e\n", (unsigned long long)k, se_hc1[k]);
+    }
+
+    int exit_code = 0;
+    if (!irls_converged || any_cg_failed) {
+        fprintf(stderr, "WARNING: Non-convergence (CONVERGED=%d, CG_FAILED=%d)\n",
+                irls_converged, any_cg_failed);
+        exit_code = 9;
+    } else if (eta_clamped_count > 0) {
+        fprintf(stderr, "WARNING: Linear predictor hit [-500, 500] clamp (%llu times; possible regressor-driven separation)\n",
+                (unsigned long long)eta_clamped_count);
+        exit_code = 10;
     }
 
     free(U);
@@ -769,5 +906,5 @@ int main(int argc, char **argv) {
     free(cnt1);
     free(active);
     munmap(mapped, file_size);
-    return 0;
+    return exit_code;
 }
