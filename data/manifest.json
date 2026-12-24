@@ -1,0 +1,210 @@
+{
+  "format": "PPMLHF01",
+  "description": "Primary-source trade datasets + deterministic 3-way separation fixture for structural gravity PPML-HDFE verification against StataNow SE ppmlhdfe 2.3.3",
+  "files": [
+    {
+      "file": "data/gegravity_2006.bin",
+      "size_bytes": 54064,
+      "sha256": "969890ba71e63c7fee57b6b351c2b758fd784223ab5178629a735f98aa897eed",
+      "N": 900,
+      "K": 5,
+      "G1": 30,
+      "G2": 30,
+      "G3": 0,
+      "G_cl": 465,
+      "n_zeros": 0,
+      "source": "USITC / Yotov, Piermartini, Monteiro & Larch (2016) Structural Gravity Sample (2006): 30 economies, 900 directed flows, 2-way exporter + importer FE, undirected pair cluster",
+      "covariates": [
+        "pta",
+        "contiguity",
+        "common_language",
+        "lndist",
+        "international"
+      ],
+      "outcome": "trade (millions USD)",
+      "reference_stata_ppmlhdfe": {
+        "stata_version": "StataNow SE",
+        "ppmlhdfe_version": "2.3.3 (02nov2025)",
+        "tol": 1e-11,
+        "N_USED": 900,
+        "N_CLUST": 465,
+        "DF_A": 59,
+        "IRLS_ITERS": 9,
+        "HDFE_SUBITERS": 51,
+        "log_lik": -1648634.3096874289,
+        "deviance": 3288638.6129338625,
+        "betas": [
+          0.47113830269428913,
+          0.8915768981515941,
+          0.03262496673328077,
+          -0.38986231309736885,
+          -3.4125844119204505
+        ],
+        "se_crv1": [
+          0.1391932297283275,
+          0.174823599784648,
+          0.10639772386513295,
+          0.0913520409774628,
+          0.27297753406779934
+        ],
+        "se_hc1": [
+          0.10765783656168686,
+          0.13273538942397775,
+          0.08407017404945773,
+          0.07299152792705292,
+          0.2151234876379524
+        ]
+      }
+    },
+    {
+      "file": "data/portwatch_ppml_80k.bin",
+      "size_bytes": 4819984,
+      "sha256": "7a1007c004766b179d2fc495ae169c072d776526c6a017cf34d6cfecfbe96aea",
+      "N": 80332,
+      "K": 5,
+      "G1": 28,
+      "G2": 2869,
+      "G3": 0,
+      "G_cl": 2660,
+      "n_zeros": 2606,
+      "source": "IMF PortWatch Daily Chokepoint Transits (2019-2026): 80,332 rows, 2,606 exact zeros, 2-way port + calendar-date FE, port x year-month CRV1 clusters",
+      "covariates": [
+        "ln1p_container",
+        "ln1p_dry_bulk",
+        "ln1p_general_cargo",
+        "ln1p_roro",
+        "ln1p_tanker"
+      ],
+      "outcome": "capacity_tons / 1e6 (million DWT)",
+      "reference_stata_ppmlhdfe": {
+        "stata_version": "StataNow SE",
+        "ppmlhdfe_version": "2.3.3 (02nov2025)",
+        "tol": 1e-11,
+        "N_USED": 80332,
+        "N_CLUST": 2660,
+        "DF_A": 2896,
+        "IRLS_ITERS": 10,
+        "HDFE_SUBITERS": 21,
+        "log_lik": -89272.46379277426,
+        "deviance": 7113.994909340009,
+        "betas": [
+          0.1642530215984796,
+          0.5166970464829372,
+          0.005358302150318115,
+          0.01979314568872217,
+          0.2570325030131192
+        ],
+        "se_crv1": [
+          0.005428403110836495,
+          0.007719198973304206,
+          0.002782522879201491,
+          0.002660178477799785,
+          0.007626741777078634
+        ],
+        "se_hc1": [
+          0.0028544631025315547,
+          0.0038582374333564293,
+          0.0022690854629950695,
+          0.0019196676526719422,
+          0.0036560382826770505
+        ]
+      }
+    },
+    {
+      "file": "data/itpde_2025_gravity_3way.bin",
+      "size_bytes": 12638760,
+      "sha256": "73e00e105f6e188ddc1179eb44ec4d05721f306ad4e49ef4f8971b2ba2646c07",
+      "N": 225691,
+      "K": 4,
+      "G1": 1171,
+      "G2": 1172,
+      "G3": 47589,
+      "G_cl": 47589,
+      "n_zeros": 70755,
+      "source": "USITC ITPD-E Release 2025 (Goods Flows, 2003/2007/2011/2015/2019): 225,691 directed international + domestic trade flows (70,755 exact zeros), 3-way structural gravity FE (exporter-year + importer-year + bilateral pair; 49,932 FEs), pair-clustered CRV1 (Bergstrand-Larch-Yotov 2015 globalization border-effect trend)",
+      "covariates": [
+        "intl_2007",
+        "intl_2011",
+        "intl_2015",
+        "intl_2019"
+      ],
+      "outcome": "trade (millions USD, incl. domestic)",
+      "reference_stata_ppmlhdfe": {
+        "stata_version": "StataNow SE",
+        "ppmlhdfe_version": "2.3.3 (02nov2025)",
+        "tol": 1e-11,
+        "N_USED": 197873,
+        "N_CLUST": 40797,
+        "DF_A": 2324,
+        "IRLS_ITERS": 22,
+        "HDFE_SUBITERS": 93,
+        "log_lik": -3672341.9864407,
+        "deviance": 6867599.658702051,
+        "betas": [
+          0.19908647522811998,
+          0.31480734398881116,
+          0.3394132183759286,
+          0.8203618379979716
+        ],
+        "se_crv1": [
+          0.020794751624844184,
+          0.04801018945658385,
+          0.049081258087472726,
+          0.07127638458049257
+        ],
+        "se_hc1": [
+          0.03454277738617831,
+          0.037718525815433605,
+          0.038223428574133765,
+          0.06412541805733506
+        ]
+      }
+    },
+    {
+      "file": "data/edge_separation_3way.bin",
+      "size_bytes": 57808,
+      "sha256": "946357bb1f6fa457e1df917beb04eceea98ec82f641e0a28cc11042df880e967",
+      "N": 1203,
+      "K": 3,
+      "G1": 82,
+      "G2": 82,
+      "G3": 242,
+      "G_cl": 242,
+      "n_zeros": 270,
+      "source": "Deterministic 3-way PPML-HDFE verification fixture: all-zero FE cells across FE1/FE2/FE3 (exact sep(fe) separation), scattered non-separated zeros, and cascading singletons",
+      "covariates": [
+        "x0",
+        "x1",
+        "x2"
+      ],
+      "outcome": "y (Poisson count)",
+      "reference_stata_ppmlhdfe": {
+        "stata_version": "StataNow SE",
+        "ppmlhdfe_version": "2.3.3 (02nov2025)",
+        "tol": 1e-11,
+        "N_USED": 1156,
+        "N_CLUST": 237,
+        "DF_A": 152,
+        "IRLS_ITERS": 7,
+        "HDFE_SUBITERS": 27,
+        "log_lik": -1904.3404179016359,
+        "deviance": 1051.1093601572131,
+        "betas": [
+          0.44179797119014264,
+          -0.3493319914502899,
+          0.19873061679526377
+        ],
+        "se_crv1": [
+          0.021304814264041426,
+          0.02821485715245704,
+          0.03568386859873783
+        ],
+        "se_hc1": [
+          0.019390614416064156,
+          0.023774720647069283,
+          0.03493866144262324
+        ]
+      }
+    }
+  ]
+}
