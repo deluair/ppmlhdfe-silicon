@@ -66,7 +66,7 @@ Measured on the **exact same Apple M4 Mac Mini (`arm64`)** against **StataNow SE
 
 Measured end-to-end and compute-only on Apple M5 (`24 GB`, macOS 27.3.1) with aligned post-allocation compute timers across `silicon_ppmlhdfe`, matched single-core C, multi-core C, Python **`pyfixest 0.70.1`** (`MapDemeaner(backend="rust")`, `iwls_tol=1e-11`), and **`statsmodels`** (explicit FE dummies on small panels).
 
-| Dataset (Apple M5) | Raw ARM64 (`16.25 KiB`) | Matched C `-O3` (`49.9 KiB`) | Multi-Core C (`49.9 KiB`) | Python `pyfixest` (Rust MAP) | Python `statsmodels` (dense FE) |
+| Dataset (Apple M5) | Raw ARM64 (`16.25 KiB`) | Matched C `-O3 -mcpu=native` (`49.8 KiB`) | Multi-Core C (`49.9 KiB`) | Python `pyfixest` (Rust MAP) | Python `statsmodels` (dense FE) |
 |---|---:|---:|---:|---:|---:|
 | **USITC `gegravity` 2006** | **5.37 ms** wall *(2.21 ms comp · 1.59 MiB)* | 5.09 ms *(2.08 ms)* | 4.30 ms *(1.17 ms)* | 624.2 ms *(406.2 ms · 175.1 MiB)* | 690.2 ms *(12.2 ms · 178.2 MiB)* |
 | **3-Way Separation Fixture** | **5.21 ms** wall *(1.95 ms comp · 1.61 MiB)* | 5.26 ms *(1.94 ms)* | 4.29 ms *(1.05 ms)* | 679.8 ms *(425.3 ms · 175.4 MiB)* | 1,819.4 ms *(1,198.5 ms · 575.1 MiB)* |
@@ -245,7 +245,7 @@ ppmlhdfe-silicon/
 │   └── manifest.json                 # SHA-256 receipts & live StataNow SE ppmlhdfe 2.3.3 oracles
 ├── baselines/
 │   ├── c/ppmlhdfe.c                  # Matched single-core clang -O3 -mcpu=native baseline
-│   ├── c/ppmlhdfe_mt.c               # Multi-core pthreads clang -O3 baseline
+│   ├── c/ppmlhdfe_mt.c               # Multi-core pthreads clang -O3 -mcpu=native baseline
 │   └── python/bench_{pyfixest,statsmodels}.py
 ├── benchmarks/
 │   ├── run_benchmarks.py             # 5-way Apple Silicon /usr/bin/time -l benchmark harness
@@ -280,12 +280,12 @@ ppmlhdfe-silicon/
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (ppmlhdfe-silicon):** **No — Rust / C (LLVM) with explicit NEON intrinsics is strictly better here (`0.91×` vs matched NEON-C / LLVM).** Beats matched 1-core C 1.14× on PortWatch 80k but trails 0.91× on ITPD-E (and multi-core C wins 2.35×); beats Rust-backed pyfixest 2–3× on wall time mainly via zero Python/Arrow overhead. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
+> **Empirical Verdict (ppmlhdfe-silicon):** **No — Rust / C (LLVM) (`-O3 -mcpu=native`) is strictly better here (`0.91×` vs matched 1-core auto-vectorized C / LLVM).** Beats matched 1-core C 1.14× on PortWatch 80k but trails 0.91× on ITPD-E (and multi-core C wins 2.35×); beats Rust-backed pyfixest 2–3× on wall time mainly via zero Python/Arrow overhead. Because Rust (`rustc -C opt-level=3 -C target-cpu=native` + `std::arch::aarch64`) shares the same LLVM AArch64 backend as Clang `-O3 -mcpu=native`, Rust/C delivers faster execution, compile-time safety, `x86_64`/Linux portability, and easy multi-core scaling without raw assembly maintenance.
 
-| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched 1-Core C / LLVM (`-O3 -mcpu=native`, auto-vec) | Multi-Core C (`-O3 -mcpu=native`, pthreads) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`USITC ITPD-E R2025 3-Way HDFE (PortWatch 80k: 1.14×)`) | **`868.4 ms`** (`1.00×`) | `788.2 ms` (**`0.91×`**) | `788.2 ms` (`0.91×`) | 1,730.0 ms (pyfixest Rust) (`2.0×` vs pyfixest Rust MAP (2.4× wall)) |
-| **Binary Footprint & Imports** | **`16,637 B`**, `77` NEON/Q ops, **`0` libc/libm imports** | `33–51 KiB` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
-| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+| **Primary Workload** (`USITC ITPD-E R2025 3-Way HDFE (PortWatch 80k: 1.14×)`) | **`868.4 ms`** (`1.00×`) | `788.1 ms` (**`0.91×`**) | `369.0 ms` (`2.35×` faster) | `1,730.0 ms` (`pyfixest` Rust; `1.99×` compute / `2.4×` wall) |
+| **Binary Footprint & Imports** | **`16,637 B`**, `77` NEON/Q ops, **`0` libc/libm imports** | `50,952 B` (`49.8 KiB`, `clang`/LLVM; same backend as `rustc`) | `51,056 B` (`49.9 KiB`, `pthread` + `libm`) | Runtime + packages (`100+ MiB`) |
+| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked; multi-core | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
