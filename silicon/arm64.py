@@ -581,6 +581,13 @@ class Arm64Asm:
         """LDR Wt, [Xn, Xm, LSL #2] (zero-extending indexed uint32 load)."""
         self.emit(0xB8607800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
 
+    def ldp_w(self, wt1: int, wt2: int, rn: int, simm_bytes: int = 0) -> None:
+        """LDP Wt1, Wt2, [Xn, #simm] (paired zero-extending uint32 load)."""
+        assert simm_bytes % 4 == 0 and -256 <= simm_bytes <= 252
+        imm7 = (simm_bytes // 4) & 0x7F
+        w = 0x29400000 | (imm7 << 15) | (_check_reg(wt2) << 10) | (_check_reg(rn) << 5) | _check_reg(wt1)
+        self.emit(w)
+
     def str_w_reg_lsl2(self, wt: int, rn: int, rm: int) -> None:
         """STR Wt, [Xn, Xm, LSL #2] (indexed uint32 store)."""
         self.emit(0xB8207800 | (_check_reg(rm) << 16) | (_check_reg(rn) << 5) | _check_reg(wt))
@@ -676,6 +683,12 @@ class Arm64Asm:
     def fcmp_d_zero(self, dn: int) -> None:
         self.emit(0x1E602008 | (_check_reg(dn) << 5))
 
+    def fcsel_d(self, dd: int, dn: int, dm: int, cond: str) -> None:
+        """FCSEL Dd, Dn, Dm, cond (branchless scalar FP64 select)."""
+        cc = COND[cond.lower()]
+        w = 0x1E600C00 | (_check_reg(dm) << 16) | (cc << 12) | (_check_reg(dn) << 5) | _check_reg(dd)
+        self.emit(w)
+
     def fcvtps_x_d(self, xd: int, dn: int) -> None:
         """FCVTPS Xd, Dn (FP64 -> signed 64-bit int, ceil toward +inf)."""
         self.emit(0x9E680000 | (_check_reg(dn) << 5) | _check_reg(xd))
@@ -744,6 +757,14 @@ class Arm64Asm:
         abc = (imm8 >> 5) & 0x7
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
+
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (dependency-breaking zero idiom on Apple Silicon)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
+    def ld1_d_lane1(self, vt: int, rn: int) -> None:
+        """LD1 {Vt.D}[1], [Xn] (load FP64 into NEON lane 1, preserving lane 0)."""
+        self.emit(0x4D408400 | (_check_reg(rn) << 5) | _check_reg(vt))
 
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""

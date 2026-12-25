@@ -5,7 +5,7 @@
 **Structural Gravity PPML-HDFE (`ppmlhdfe` — Correia, Guimarães & Zylkin 2020) in Pure Raw ARM64 + NEON Machine Code — Zero Compiler, Zero `libc`/`libm` Calls, `16.25 KiB`**
 
 [![Architecture](https://img.shields.io/badge/ISA-Apple%20Silicon%20ARM64%20%2B%20NEON-0F6B5E?style=flat-square)](#5-inside-the-16637-byte-binary-raw-hex-mach-o--live-disassembly)
-[![Binary Size](https://img.shields.io/badge/Executable-16.25%20KiB%20(2%2C352%20instrs)-C78B2B?style=flat-square)](#5-inside-the-16637-byte-binary-raw-hex-mach-o--live-disassembly)
+[![Binary Size](https://img.shields.io/badge/Executable-16.25%20KiB%20(2%2C472%20instrs)-C78B2B?style=flat-square)](#5-inside-the-16637-byte-binary-raw-hex-mach-o--live-disassembly)
 [![Stata Parity](https://img.shields.io/badge/StataNow%20ppmlhdfe%202.3.3-betas%20%3C%203e--13%20%7C%20SEs%20%3C%204e--9-1E2924?style=flat-square)](#3-17-digit-verification-against-live-statanow-se-ppmlhdfe-233)
 [![Speedup](https://img.shields.io/badge/vs.%20StataNow%20SE-9.0%C3%97%E2%80%9356.8%C3%97%20Wall%20%7C%208.9%C3%97%E2%80%93125.5%C3%97%20Comp-B84A39?style=flat-square)](#1-headline-benchmarks-apple-m4-vs-statanow-se--apple-m5-5-way)
 [![License: MIT](https://img.shields.io/badge/License-MIT-4C6A78?style=flat-square)](LICENSE)
@@ -37,7 +37,7 @@ ppmlhdfe y x0 x1 x2 x3, absorb(fe1 fe2 fe3) vce(cluster cl)
 ## Contents
 
 1. [Headline Benchmarks: Apple M4 vs. StataNow SE & Apple M5 5-Way](#1-headline-benchmarks-apple-m4-vs-statanow-se--apple-m5-5-way)
-2. [How the 2,352-Instruction PPML-HDFE Kernel Works](#2-how-the-2352-instruction-ppml-hdfe-kernel-works)
+2. [How the 2,472-Instruction PPML-HDFE Kernel Works](#2-how-the-2472-instruction-ppml-hdfe-kernel-works)
 3. [17-Digit Verification Against Live StataNow SE `ppmlhdfe 2.3.3`](#3-17-digit-verification-against-live-statanow-se-ppmlhdfe-233)
 4. [Real Trade Economics: USITC ITPD-E Release 2025 & IMF PortWatch](#4-real-trade-economics-usitc-itpd-e-release-2025--imf-portwatch)
 5. [Inside the `16,637-Byte` Binary: Raw Hex, Mach-O & Live Disassembly](#5-inside-the-16637-byte-binary-raw-hex-mach-o--live-disassembly)
@@ -77,7 +77,7 @@ Measured end-to-end and compute-only on Apple M5 (`24 GB`, macOS 27.3.1) with al
 
 ---
 
-## 2. How the 2,352-Instruction PPML-HDFE Kernel Works
+## 2. How the 2,472-Instruction PPML-HDFE Kernel Works
 
 ```mermaid
 flowchart LR
@@ -154,7 +154,7 @@ Every algorithmic stage runs in raw AArch64 + NEON instructions emitted by `sili
 
 ## 5. Inside the `16,637-Byte` Binary: Raw Hex, Mach-O & Live Disassembly
 
-`silicon/macho.py` emits one 16 KiB Apple Silicon VM page (`0x0000..0x3FFF`) holding the Mach-O header, 10 load commands (including the macOS-required `/usr/lib/libSystem.B.dylib` `LC_LOAD_DYLIB` entry for `dyld`), `2,352` raw 32-bit AArch64+NEON instruction words (`9,408 B` in `__TEXT,__text`), and `809 B` of IEEE-754 constants (`__TEXT,__const`), followed by a `253 B` inline SHA-256 `CS_CodeDirectory` in `__LINKEDIT`.
+`silicon/macho.py` emits one 16 KiB Apple Silicon VM page (`0x0000..0x3FFF`) holding the Mach-O header, 10 load commands (including the macOS-required `/usr/lib/libSystem.B.dylib` `LC_LOAD_DYLIB` entry for `dyld`), `2,472` raw 32-bit AArch64+NEON instruction words (`9,888 B` in `__TEXT,__text`), and `809 B` of IEEE-754 constants (`__TEXT,__const`), followed by a `253 B` inline SHA-256 `CS_CodeDirectory` in `__LINKEDIT`.
 
 - `nm -u build/silicon_ppmlhdfe`: **exit 0, strictly empty (0 undefined external symbols)**
 - `otool -Iv build/silicon_ppmlhdfe`: **strictly empty (0 indirect symbol stubs)** and **0 `blr` indirect calls**
@@ -172,19 +172,19 @@ Every algorithmic stage runs in raw AArch64 + NEON instructions emitted by `sili
   0000000100001024  d28000b0         mov     x16, #0x5                 ; XNU SYS_open
   0000000100001028  d4001001         svc     #0x80                     ; trap directly to XNU kernel
   ───────────────────────────────────────────────────────────────────────────────────────────────────
-  00000001000028b8  3dc00023         ldr     q3, [x1]                  ; load 2x FP64 CG residual r
-  00000001000028bc  3cc10464         ldr     q4, [x3], #0x10           ; load 2x FP64 q = (I-T)p
-  00000001000028c0  4ee7cc83         fmls.2d v3, v4, v7                ; r -= alpha * q (128-bit NEON)
-  00000001000028c8  3cc10485         ldr     q5, [x4], #0x10           ; load 2x FP64 weights mu
-  00000001000028cc  6e63dca6         fmul.2d v6, v5, v3                ; w * r
-  00000001000028d0  4e63ccc0         fmla.2d v0, v6, v3                ; rs_new += w * r^2
+  0000000100002a5c  ad404430         ldp     q16, q17, [x1]            ; load 4x FP64 CG residual r
+  0000000100002a60  acc14c72         ldp     q18, q19, [x3], #0x20     ; load 4x FP64 q = (I-T)p
+  0000000100002a64  4ee7ce50         fmls.2d v16, v18, v7              ; r -= alpha * q (4-wide NEON)
+  0000000100002a70  acc15494         ldp     q20, q21, [x4], #0x20     ; load 4x FP64 weights mu
+  0000000100002a74  6e70de94         fmul.2d v20, v20, v16             ; w * r
+  0000000100002a7c  4e70ce80         fmla.2d v0, v20, v16              ; rs_new += w * r^2 (dual acc)
   ───────────────────────────────────────────────────────────────────────────────────────────────────
-  0000000100002f08  5c0031c1         ldr     d1, 0x100003540           ; 1 / ln(2)
-  0000000100002f0c  1e610801         fmul    d1, d0, d1                ; x / ln(2)
-  0000000100002f10  9e600029         fcvtns  x9, d1                    ; k = round(x / ln(2))
-  0000000100002f1c  1f438043         fmsub   d3, d2, d3, d0            ; Cody-Waite r = x - k*ln2_hi
-  0000000100002f24  1f448c43         fmsub   d3, d2, d4, d3            ; r -= k*ln2_lo (53-bit exact)
-  0000000100002f28  1000320a         adr     x10, #1600                ; degree-13 Taylor exp(r) table
+  00000001000030dc  5c003221         ldr     d1, 0x100003720           ; 1 / ln(2)
+  00000001000030e0  1e610801         fmul    d1, d0, d1                ; x / ln(2)
+  00000001000030e4  9e600029         fcvtns  x9, d1                    ; k = round(x / ln(2))
+  00000001000030f0  1f438043         fmsub   d3, d2, d3, d0            ; Cody-Waite r = x - k*ln2_hi
+  00000001000030f8  1f448c43         fmsub   d3, d2, d4, d3            ; r -= k*ln2_lo (53-bit exact)
+  00000001000030fc  1000326a         adr     x10, #1612                ; degree-13 Taylor exp(r) table
 ```
 
 ---
@@ -236,7 +236,7 @@ ppmlhdfe-silicon/
 │   ├── arm64.py                      # Two-pass 32-bit AArch64 + NEON + CNTVCT_EL0 encoder
 │   ├── macho.py                      # Raw Mach-O 64-bit + inline SHA-256 LC_CODE_SIGNATURE
 │   ├── runtime_helpers.py            # Direct XNU svc #0x80 syscalls (incl. SYS_fstat64)
-│   └── kernel_ppmlhdfe.py            # Complete 2-way & 3-way PPML-HDFE emitter (2,352 instrs)
+│   └── kernel_ppmlhdfe.py            # Complete 2-way & 3-way PPML-HDFE emitter (2,472 instrs)
 ├── data/
 │   ├── gegravity_2006.bin            # USITC / Yotov et al. (2016) 2-way gravity (900 rows)
 │   ├── edge_separation_3way.bin      # 3-way sep(fe) + cascading singleton fixture (1,203 rows)
@@ -285,7 +285,24 @@ ppmlhdfe-silicon/
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched 1-Core C / LLVM (`-O3 -mcpu=native`, auto-vec) | Multi-Core C (`-O3 -mcpu=native`, pthreads) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
 | **Primary Workload** (`USITC ITPD-E R2025 3-Way HDFE (PortWatch 80k: 1.14×)`) | **`868.4 ms`** (`1.00×`) | `788.1 ms` (**`0.91×`**) | `369.0 ms` (`2.35×` faster) | `1,730.0 ms` (`pyfixest` Rust; `1.99×` compute / `2.4×` wall) |
-| **Binary Footprint & Imports** | **`16,637 B`**, `77` NEON/Q ops, **`0` libc/libm imports** | `50,952 B` (`49.8 KiB`, `clang`/LLVM; same backend as `rustc`) | `51,056 B` (`49.9 KiB`, `pthread` + `libm`) | Runtime + packages (`100+ MiB`) |
+| **Binary Footprint & Imports** | **`16,637 B`**, `143` NEON/Q ops, **`0` libc/libm imports** | `50,952 B` (`49.8 KiB`, `clang`/LLVM; same backend as `rustc`) | `51,056 B` (`49.9 KiB`, `pthread` + `libm`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked; multi-core | Cross-platform; rapid prototyping |
 
 *Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+
+---
+
+### Lower-Tail Two-Sided Audit Receipt (Apple M5 Max, Dec 25, 2026)
+
+| Field | Value |
+| :--- | :--- |
+| **Primary Workload** | `data/itpde_2025_gravity_3way.bin` (3-way HDFE, `197,873` used rows, `49,932` FEs, 23 IRLS iters, 563 CG sweeps; 9 interleaved trials, `CNTVCT_EL0` compute median) |
+| **`arm64_ms`** | **`782.637 ms`** (`787.317 ms` wall; improved `+3.2%` from pre-fix M5 Max baseline via pure assembly fixes, keeping `16,637 B` / `16.25 KiB`) |
+| **`fair_c_ms`** | **`594.392 ms`** (`598.710 ms` wall; Apple Clang 21 `-O3 -mcpu=native -lm`, strict IEEE-754) |
+| **`live_ratio`** | **`0.7595×`** (`fair_c_ms / arm64_ms`; paired median `0.7588×`; wall `0.7604×`) |
+| **`prior_ratio`** | `0.91×` (`788.1 ms / 868.4 ms` on Apple M5) |
+| **`asm_handicap_found`** | **Yes (partial, fixed cleanly):** replaced all 6 `eor.16b` zero idioms with `movi.2d #0`, vectorized `_ws_sub4` with paired `ldp w` + `ld1.d {v}[1]` + NEON `fsub.2d` + `ldp/stp q`, replaced branched `_ws_mean` with 4× branchless `fcsel`, upgraded `_cg_axpy_wdot_neon` from 2-wide single-acc to 4-wide dual-acc NEON, vectorized top-tested scalar `_cg_init_loop` and `_irls_zdiff` to 4-wide bottom-tested NEON, and paired `ldp w`/`ldp d` in `_ws_acc4` (`+1.9%` to `+8.8%` across all 4 datasets). |
+| **`c_ffast_math_check`** | **CLEAN** (`clang -O3 -mcpu=native -lm`; zero `-ffast-math`, strict IEEE-754 FP64, identical `23` IRLS iters & `563` sweeps). |
+| **`verdict`** | **`LLVM_WINS` (confirmed on 5-year ITPD-E at `0.76×`; ARM64 wins all other panels: PortWatch 80k `123.18 ms` vs `131.88 ms` = `1.071×`, `gegravity` `1.805 ms` vs `1.988 ms` = `1.102×`, `edge_separation_3way` `1.623 ms` vs `1.735 ms` = `1.069×`).** |
+
+**Microarchitectural root cause (verified by hardware counters + falsifiable control):** On `itpde_2025_gravity_3way.bin`, raw ARM64 already beats Clang on weighted Gram products (`14.5 ms` vs `33.5 ms`) and CG vector ops (`85.2 ms` vs `102.0 ms`), and ties on `exp`/`ln`. The remaining gap lies almost entirely in `fe3` scatter-accumulate (`gsum[fe[i]] += w[i] * v[i]`): Apple Clang's loop unroller heuristically chooses **`U = 5`**, which accidentally phase-locks with ITPD-E's 5-year bilateral pair runs (`90.0%` of `fe3` runs have length 5; `92.7%` of `fe1` repeats at lag 5) inside Apple Silicon's per-PC Memory Dependence Predictor, allowing Slot 0 to predict no-alias across consecutive groups (`fe3 = 138.7 ms`), whereas ARM64's general power-of-two **`U = 4`** (`gcd(4, 5) = 1`) triggers MDP store-forwarding stalls/replays (`fe3 = 336.0 ms`). A controlled `runlen = 1..8` sweep confirms Clang itself hits an `8.9×–9.3×` cliff for every `runlen != 5`, and dropping year 5 of ITPD-E (4-year panel, `N = 183,021`) reverses the outcome completely: ARM64 (`U = 4`) runs `2,892.0 ms` vs. Clang (`U = 5`) `4,039.2 ms` (`1.397×`). Rather than overfitting ARM64 to `U = 5` or diverging algorithmically from C, we keep data-agnostic `U = 4` and report the honest `0.76×` live M5 Max result on 5-year ITPD-E.

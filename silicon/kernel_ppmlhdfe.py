@@ -938,21 +938,45 @@ def _emit_stage2_irls(asm: Arm64Asm) -> None:
     asm.add_imm(24, 24, 1)
     asm.b("_irls_cp_x")
 
-    # iter > 1: Z[0][i] += z[i] - z_last[i] (NEON 2-wide)
+    # iter > 1: Z[0][i] += z[i] - z_last[i] (4-wide bottom-tested NEON)
     asm.label("_irls_warm_next")
     _ld_s(asm, 23, S_Z_LAST)
-    asm.movz(0, 0)
-    asm.label("_irls_zdiff")
-    asm.cmp(0, 19)
-    asm.b_cond("hs", "_irls_demean")
-    asm.ldr_d_reg_lsl3(0, 22, 0)
-    asm.ldr_d_reg_lsl3(1, 25, 0)
-    asm.ldr_d_reg_lsl3(2, 23, 0)
-    asm.fsub_d(1, 1, 2)
-    asm.fadd_d(0, 0, 1)
-    asm.str_d_reg_lsl3(0, 22, 0)
-    asm.add_imm(0, 0, 1)
-    asm.b("_irls_zdiff")
+    asm.mov(0, 22)          # p_Z0
+    asm.mov(1, 25)          # p_z
+    asm.mov(2, 23)          # p_zlast
+    asm.lsr_imm(9, 19, 2)   # N_eff // 4
+    asm.cbz(9, "_irls_zd_rem2")
+    asm.label("_irls_zd_l4")
+    asm.ldp_q(0, 1, 0, 0)
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.ldp_q_post(4, 5, 2, 32)
+    asm.fsub_2d(2, 2, 4)
+    asm.fsub_2d(3, 3, 5)
+    asm.fadd_2d(0, 0, 2)
+    asm.fadd_2d(1, 1, 3)
+    asm.stp_q_post(0, 1, 0, 32)
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_irls_zd_l4")
+    asm.label("_irls_zd_rem2")
+    asm.movz(10, 2)
+    asm.and_reg(9, 19, 10)
+    asm.cbz(9, "_irls_zd_rem1")
+    asm.ldr_q(0, 0, 0)
+    asm.ldr_q_post(2, 1, 16)
+    asm.ldr_q_post(4, 2, 16)
+    asm.fsub_2d(2, 2, 4)
+    asm.fadd_2d(0, 0, 2)
+    asm.str_q_post(0, 0, 16)
+    asm.label("_irls_zd_rem1")
+    asm.movz(10, 1)
+    asm.and_reg(9, 19, 10)
+    asm.cbz(9, "_irls_demean")
+    asm.ldr_d(0, 0, 0)
+    asm.ldr_d(2, 1, 0)
+    asm.ldr_d(4, 2, 0)
+    asm.fsub_d(2, 2, 4)
+    asm.fadd_d(0, 0, 2)
+    asm.str_d(0, 0, 0)
 
     # 4) Weighted symmetric CG demeaning across c = 0..K
     asm.label("_irls_demean")
@@ -1599,15 +1623,21 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     # Leaf: updates d0 = max(d0, max_g |mean_g|); preserves x0-x6, x19-x28, d8-d15
     # ------------------------------------------------------------------
     asm.label("_weighted_sweep")
-    # 1) Zero gsum[0..G-1] (4 doubles / 32 bytes per iteration via STP Q)
-    asm.eor_v16b(4, 4, 4)
+    # 1) Zero gsum[0..G-1] (8 doubles / 64 bytes per iter via dependency-free MOVI.2D #0 + STP Q)
+    asm.movi_2d_zero(4)
     asm.mov(9, 5)          # ptr = gsum
-    asm.lsr_imm(10, 4, 2)  # G // 4
-    asm.cbz(10, "_ws_z_tail")
-    asm.label("_ws_z4")
+    asm.lsr_imm(10, 4, 3)  # G // 8
+    asm.cbz(10, "_ws_z_rem4")
+    asm.label("_ws_z8")
+    asm.stp_q_post(4, 4, 9, 32)
     asm.stp_q_post(4, 4, 9, 32)
     asm.subs_imm(10, 10, 1)
-    asm.b_cond("ne", "_ws_z4")
+    asm.b_cond("ne", "_ws_z8")
+    asm.label("_ws_z_rem4")
+    asm.movz(11, 4)
+    asm.and_reg(10, 4, 11)
+    asm.cbz(10, "_ws_z_tail")
+    asm.stp_q_post(4, 4, 9, 32)
     asm.label("_ws_z_tail")
     asm.movz(11, 3)
     asm.and_reg(10, 4, 11)
@@ -1617,7 +1647,7 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.subs_imm(10, 10, 1)
     asm.b_cond("ne", "_ws_z1")
 
-    # 2) Accumulate gsum[fe[i]] += v[i] * w[i] (4x unrolled pointer-stepping)
+    # 2) Accumulate gsum[fe[i]] += v[i] * w[i] (4x unrolled, paired LDP W + non-post-index LDP D)
     asm.label("_ws_acc_init")
     asm.mov(9, 0)          # p_v
     asm.mov(10, 1)         # p_w
@@ -1625,10 +1655,9 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.lsr_imm(12, 3, 2)  # N // 4
     asm.cbz(12, "_ws_acc_tail")
     asm.label("_ws_acc4")
-    asm.ldp_d_post(1, 2, 9, 16)
-    asm.ldp_d_post(3, 4, 10, 16)
-    asm.ldr_w(13, 11, 0)
-    asm.ldr_w(14, 11, 4)
+    asm.ldp_w(13, 14, 11, 0)
+    asm.ldp_d(1, 2, 9, 0)
+    asm.ldp_d(3, 4, 10, 0)
     asm.ldr_d_reg_lsl3(5, 5, 13)
     asm.fmadd_d(5, 1, 3, 5)
     asm.str_d_reg_lsl3(5, 5, 13)
@@ -1636,18 +1665,19 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.fmadd_d(6, 2, 4, 6)
     asm.str_d_reg_lsl3(6, 5, 14)
 
-    asm.ldp_d_post(1, 2, 9, 16)
-    asm.ldp_d_post(3, 4, 10, 16)
-    asm.ldr_w(13, 11, 8)
-    asm.ldr_w(14, 11, 12)
+    asm.ldp_w(13, 14, 11, 8)
+    asm.ldp_d(1, 2, 9, 16)
+    asm.ldp_d(3, 4, 10, 16)
+    asm.ldr_d_reg_lsl3(5, 5, 13)
+    asm.fmadd_d(5, 1, 3, 5)
+    asm.str_d_reg_lsl3(5, 5, 13)
+    asm.ldr_d_reg_lsl3(6, 5, 14)
+    asm.fmadd_d(6, 2, 4, 6)
+    asm.str_d_reg_lsl3(6, 5, 14)
+
+    asm.add_imm(9, 9, 32)
+    asm.add_imm(10, 10, 32)
     asm.add_imm(11, 11, 16)
-    asm.ldr_d_reg_lsl3(5, 5, 13)
-    asm.fmadd_d(5, 1, 3, 5)
-    asm.str_d_reg_lsl3(5, 5, 13)
-    asm.ldr_d_reg_lsl3(6, 5, 14)
-    asm.fmadd_d(6, 2, 4, 6)
-    asm.str_d_reg_lsl3(6, 5, 14)
-
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_ws_acc4")
 
@@ -1666,11 +1696,48 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_ws_acc1")
 
-    # 3) gsum[g] *= inv_w[g] and track d0 = max(d0, |gsum[g]|)
+    # 3) gsum[g] *= inv_w[g] and track d0 = max(d0, |gsum[g]|) (4x unrolled branchless FCSEL)
     asm.label("_ws_mean_init")
     asm.mov(9, 5)          # p_gsum
     asm.mov(10, 6)         # p_invw
-    asm.mov(12, 4)         # count = G
+    asm.lsr_imm(12, 4, 2)  # G // 4
+    asm.cbz(12, "_ws_mean_tail")
+    asm.fmov_d(7, 0)       # dual max accumulator
+    asm.label("_ws_mean4")
+    asm.ldp_d(1, 2, 9, 0)
+    asm.ldp_d(3, 4, 10, 0)
+    asm.fmul_d(1, 1, 3)
+    asm.fmul_d(2, 2, 4)
+    asm.stp_d(1, 2, 9, 0)
+    asm.fabs_d(1, 1)
+    asm.fabs_d(2, 2)
+    asm.fcmp_d(1, 0)
+    asm.fcsel_d(0, 1, 0, "gt")
+    asm.fcmp_d(2, 7)
+    asm.fcsel_d(7, 2, 7, "gt")
+
+    asm.ldp_d(1, 2, 9, 16)
+    asm.ldp_d(3, 4, 10, 16)
+    asm.fmul_d(1, 1, 3)
+    asm.fmul_d(2, 2, 4)
+    asm.stp_d(1, 2, 9, 16)
+    asm.fabs_d(1, 1)
+    asm.fabs_d(2, 2)
+    asm.fcmp_d(1, 0)
+    asm.fcsel_d(0, 1, 0, "gt")
+    asm.fcmp_d(2, 7)
+    asm.fcsel_d(7, 2, 7, "gt")
+
+    asm.add_imm(9, 9, 32)
+    asm.add_imm(10, 10, 32)
+    asm.subs_imm(12, 12, 1)
+    asm.b_cond("ne", "_ws_mean4")
+    asm.fcmp_d(7, 0)
+    asm.fcsel_d(0, 7, 0, "gt")
+
+    asm.label("_ws_mean_tail")
+    asm.movz(15, 3)
+    asm.and_reg(12, 4, 15)
     asm.cbz(12, "_ws_sub_init")
     asm.label("_ws_mean")
     asm.ldr_d(1, 9, 0)
@@ -1679,36 +1746,30 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.str_d_post(1, 9, 8)
     asm.fabs_d(3, 1)
     asm.fcmp_d(3, 0)
-    asm.b_cond("le", "_ws_mean_n")
-    asm.fmov_d(0, 3)
-    asm.label("_ws_mean_n")
+    asm.fcsel_d(0, 3, 0, "gt")
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_ws_mean")
 
-    # 4) v[i] -= gsum[fe[i]] (4x unrolled pointer-stepping)
+    # 4) v[i] -= gsum[fe[i]] (4-wide NEON: paired LDP W + LD1.D lane 1 + LDP/STP Q + FSUB.2D)
     asm.label("_ws_sub_init")
     asm.mov(9, 0)          # p_v
     asm.mov(11, 2)         # p_fe
     asm.lsr_imm(12, 3, 2)  # N // 4
     asm.cbz(12, "_ws_sub_tail")
     asm.label("_ws_sub4")
-    asm.ldp_d(1, 2, 9, 0)
-    asm.ldp_d(3, 4, 9, 16)
-    asm.ldr_w(13, 11, 0)
-    asm.ldr_w(14, 11, 4)
-    asm.ldr_w(15, 11, 8)
-    asm.ldr_w(16, 11, 12)
+    asm.ldp_w(13, 14, 11, 0)
+    asm.ldp_w(15, 16, 11, 8)
     asm.add_imm(11, 11, 16)
-    asm.ldr_d_reg_lsl3(5, 5, 13)
-    asm.ldr_d_reg_lsl3(6, 5, 14)
-    asm.fsub_d(1, 1, 5)
-    asm.fsub_d(2, 2, 6)
-    asm.ldr_d_reg_lsl3(5, 5, 15)
-    asm.ldr_d_reg_lsl3(6, 5, 16)
-    asm.fsub_d(3, 3, 5)
-    asm.fsub_d(4, 4, 6)
-    asm.stp_d_post(1, 2, 9, 16)
-    asm.stp_d_post(3, 4, 9, 16)
+    asm.add(14, 5, 14, shift_lsl=3)
+    asm.add(16, 5, 16, shift_lsl=3)
+    asm.ldr_d_reg_lsl3(1, 5, 13)
+    asm.ld1_d_lane1(1, 14)
+    asm.ldp_q(2, 3, 9, 0)
+    asm.fsub_2d(2, 2, 1)
+    asm.ldr_d_reg_lsl3(4, 5, 15)
+    asm.ld1_d_lane1(4, 16)
+    asm.fsub_2d(3, 3, 4)
+    asm.stp_q_post(2, 3, 9, 32)
     asm.subs_imm(12, 12, 1)
     asm.b_cond("ne", "_ws_sub4")
 
@@ -1821,26 +1882,17 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.bl("_memcpy_f64_neon")
     asm.b("_cg_done")
 
-    # r[i] = p[i] = q[i] - v[i]; rs_old = <r, r>_W (d9); v_norm2 = <v, v>_W (d10)
+    # r[i] = p[i] = q[i] - v[i]; rs_old = <r, r>_W (d9); v_norm2 = <v, v>_W (d10) (4-wide NEON)
     asm.label("_cg_init_rp")
-    asm.fmov_d_x(9, XZR)
-    asm.fmov_d_x(10, XZR)
-    asm.movz(0, 0)
-    asm.label("_cg_init_loop")
-    asm.cmp(0, 20)
-    asm.b_cond("hs", "_cg_tol2")
-    asm.ldr_d_reg_lsl3(0, 24, 0)  # q[i]
-    asm.ldr_d_reg_lsl3(1, 19, 0)  # v[i]
-    asm.ldr_d_reg_lsl3(2, 21, 0)  # w[i]
-    asm.fsub_d(3, 0, 1)           # ri = q[i] - v[i]
-    asm.str_d_reg_lsl3(3, 22, 0)  # r[i] = ri
-    asm.str_d_reg_lsl3(3, 23, 0)  # p[i] = ri
-    asm.fmul_d(4, 2, 3)
-    asm.fmadd_d(9, 4, 3, 9)       # rs_old += w * ri^2
-    asm.fmul_d(5, 2, 1)
-    asm.fmadd_d(10, 5, 1, 10)     # v_norm2 += w * vi^2
-    asm.add_imm(0, 0, 1)
-    asm.b("_cg_init_loop")
+    asm.mov(0, 19)  # v
+    asm.mov(1, 24)  # q
+    asm.mov(2, 21)  # w
+    asm.mov(3, 22)  # r
+    asm.mov(4, 23)  # p
+    asm.mov(5, 20)  # N
+    asm.bl("_cg_init_rp_neon")
+    asm.fmov_d(9, 0)
+    asm.fmov_d(10, 1)
 
     asm.label("_cg_tol2")
     asm.fmov_x_d(9, 9)
@@ -1951,16 +2003,24 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # ------------------------------------------------------------------
-    # _memcpy_f64_neon(x0=dst, x1=src, x2=n): 4-double/iter NEON copy + tail
+    # _memcpy_f64_neon(x0=dst, x1=src, x2=n): 8-double (64 B)/iter NEON copy + tail
     # ------------------------------------------------------------------
     asm.label("_memcpy_f64_neon")
-    asm.lsr_imm(9, 2, 2)
+    asm.lsr_imm(9, 2, 3)
+    asm.cbz(9, "_mc_rem4")
+    asm.label("_mc_l8")
+    asm.ldp_q_post(0, 1, 1, 32)
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.stp_q_post(0, 1, 0, 32)
+    asm.stp_q_post(2, 3, 0, 32)
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_mc_l8")
+    asm.label("_mc_rem4")
+    asm.movz(10, 4)
+    asm.and_reg(9, 2, 10)
     asm.cbz(9, "_mc_rem2")
-    asm.label("_mc_l4")
     asm.ldp_q_post(0, 1, 1, 32)
     asm.stp_q_post(0, 1, 0, 32)
-    asm.subs_imm(9, 9, 1)
-    asm.b_cond("ne", "_mc_l4")
     asm.label("_mc_rem2")
     asm.movz(10, 2)
     asm.and_reg(9, 2, 10)
@@ -1977,30 +2037,92 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.ret()
 
     # ------------------------------------------------------------------
+    # _cg_init_rp_neon(x0=v, x1=q, x2=w, x3=r, x4=p, x5=n) -> (d0=rs_old, d1=v_norm2)
+    # 4-wide dual-accumulator bottom-tested NEON: r=p=q-v; rs_old=<r,r>_W; v_norm2=<v,v>_W
+    # ------------------------------------------------------------------
+    asm.label("_cg_init_rp_neon")
+    asm.movi_2d_zero(0)     # rs0
+    asm.movi_2d_zero(1)     # rs1
+    asm.movi_2d_zero(2)     # vn0
+    asm.movi_2d_zero(3)     # vn1
+    asm.lsr_imm(9, 5, 2)    # n // 4
+    asm.cbz(9, "_cir_rem2")
+    asm.label("_cir_l4")
+    asm.ldp_q_post(4, 5, 1, 32)    # q0, q1
+    asm.ldp_q_post(6, 7, 0, 32)    # v0, v1
+    asm.fsub_2d(4, 4, 6)           # r0 = q0 - v0
+    asm.fsub_2d(5, 5, 7)           # r1 = q1 - v1
+    asm.stp_q_post(4, 5, 3, 32)    # r[0..3]
+    asm.stp_q_post(4, 5, 4, 32)    # p[0..3]
+    asm.ldp_q_post(16, 17, 2, 32)  # w0, w1
+    asm.fmul_2d(18, 16, 4)         # w0 * r0
+    asm.fmul_2d(19, 17, 5)         # w1 * r1
+    asm.fmla_2d(0, 18, 4)          # rs0 += w0 * r0^2
+    asm.fmla_2d(1, 19, 5)          # rs1 += w1 * r1^2
+    asm.fmul_2d(16, 16, 6)         # w0 * v0
+    asm.fmul_2d(17, 17, 7)         # w1 * v1
+    asm.fmla_2d(2, 16, 6)          # vn0 += w0 * v0^2
+    asm.fmla_2d(3, 17, 7)          # vn1 += w1 * v1^2
+    asm.subs_imm(9, 9, 1)
+    asm.b_cond("ne", "_cir_l4")
+    asm.fadd_2d(0, 0, 1)
+    asm.fadd_2d(2, 2, 3)
+
+    asm.label("_cir_rem2")
+    asm.movz(10, 2)
+    asm.and_reg(9, 5, 10)
+    asm.cbz(9, "_cir_hsum")
+    asm.ldr_q_post(4, 1, 16)
+    asm.ldr_q_post(6, 0, 16)
+    asm.fsub_2d(4, 4, 6)
+    asm.str_q_post(4, 3, 16)
+    asm.str_q_post(4, 4, 16)
+    asm.ldr_q_post(16, 2, 16)
+    asm.fmul_2d(18, 16, 4)
+    asm.fmla_2d(0, 18, 4)
+    asm.fmul_2d(16, 16, 6)
+    asm.fmla_2d(2, 16, 6)
+
+    asm.label("_cir_hsum")
+    asm.faddp_d(0, 0)
+    asm.faddp_d(1, 2)
+
+    asm.movz(10, 1)
+    asm.and_reg(9, 5, 10)
+    asm.cbz(9, "_cir_ret")
+    asm.ldr_d(4, 1, 0)
+    asm.ldr_d(6, 0, 0)
+    asm.ldr_d(16, 2, 0)
+    asm.fsub_d(4, 4, 6)
+    asm.str_d(4, 3, 0)
+    asm.str_d(4, 4, 0)
+    asm.fmul_d(18, 16, 4)
+    asm.fmadd_d(0, 18, 4, 0)
+    asm.fmul_d(16, 16, 6)
+    asm.fmadd_d(1, 16, 6, 1)
+    asm.label("_cir_ret")
+    asm.ret()
+
+    # ------------------------------------------------------------------
     # _cg_sub_wdot_neon(x0=p, x1=q, x2=w, x3=n) -> d0
     # Computes q[i] = p[i] - q[i] and returns sum_i w[i] * p[i] * q[i] (4-wide NEON)
     # ------------------------------------------------------------------
     asm.label("_cg_sub_wdot_neon")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
     asm.lsr_imm(9, 3, 2)
     asm.cbz(9, "_csw_rem2")
     asm.label("_csw_l4")
-    asm.ldr_q_post(2, 0, 16)   # p0
-    asm.ldr_q(3, 1, 0)         # q0
-    asm.ldr_q_post(4, 2, 16)   # w0
-    asm.fsub_2d(3, 2, 3)       # q0 = p0 - q0
-    asm.str_q_post(3, 1, 16)
-    asm.fmul_2d(2, 2, 4)       # w0 * p0
-    asm.fmla_2d(0, 2, 3)       # acc0 += w0*p0*q0
-
-    asm.ldr_q_post(5, 0, 16)   # p1
-    asm.ldr_q(6, 1, 0)         # q1
-    asm.ldr_q_post(7, 2, 16)   # w1
-    asm.fsub_2d(6, 5, 6)       # q1 = p1 - q1
-    asm.str_q_post(6, 1, 16)
-    asm.fmul_2d(5, 5, 7)       # w1 * p1
-    asm.fmla_2d(1, 5, 6)       # acc1 += w1*p1*q1
+    asm.ldp_q_post(2, 5, 0, 32)   # p0, p1
+    asm.ldp_q(3, 6, 1, 0)         # q0, q1
+    asm.ldp_q_post(4, 7, 2, 32)   # w0, w1
+    asm.fsub_2d(3, 2, 3)          # q0 = p0 - q0
+    asm.fsub_2d(6, 5, 6)          # q1 = p1 - q1
+    asm.stp_q_post(3, 6, 1, 32)
+    asm.fmul_2d(2, 2, 4)          # w0 * p0
+    asm.fmul_2d(5, 5, 7)          # w1 * p1
+    asm.fmla_2d(0, 2, 3)          # acc0 += w0*p0*q0
+    asm.fmla_2d(1, 5, 6)          # acc1 += w1*p1*q1
 
     asm.subs_imm(9, 9, 1)
     asm.b_cond("ne", "_csw_l4")
@@ -2036,30 +2158,52 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
 
     # ------------------------------------------------------------------
     # _cg_axpy_wdot_neon(x0=v, x1=r, x2=p, x3=q, x4=w, x5=n, d0=alpha) -> d0 (rs_new)
-    # Fused 2-wide NEON: v += alpha*p; r -= alpha*q; rs_new += w * r^2
+    # Fused 4-wide dual-accumulator NEON: v += alpha*p; r -= alpha*q; rs_new += w * r^2
     # ------------------------------------------------------------------
     asm.label("_cg_axpy_wdot_neon")
     asm.dup_2d_elem0(7, 0)     # v7 = [alpha, alpha]
-    asm.eor_v16b(0, 0, 0)      # v0 = acc0
-    asm.lsr_imm(9, 5, 1)       # n // 2
-    asm.cbz(9, "_caw_hsum")
-    asm.label("_caw_l2")
-    asm.ldr_q(1, 0, 0)         # v
-    asm.ldr_q_post(2, 2, 16)   # p
-    asm.fmla_2d(1, 2, 7)       # v += alpha * p
-    asm.str_q_post(1, 0, 16)
+    asm.movi_2d_zero(0)        # v0 = acc0
+    asm.movi_2d_zero(1)        # v1 = acc1
+    asm.lsr_imm(9, 5, 2)       # n // 4
+    asm.cbz(9, "_caw_rem2")
+    asm.label("_caw_l4")
+    asm.ldp_q(2, 3, 0, 0)          # v0, v1
+    asm.ldp_q_post(4, 5, 2, 32)    # p0, p1
+    asm.fmla_2d(2, 4, 7)           # v0 += alpha * p0
+    asm.fmla_2d(3, 5, 7)           # v1 += alpha * p1
+    asm.stp_q_post(2, 3, 0, 32)
 
-    asm.ldr_q(3, 1, 0)         # r
-    asm.ldr_q_post(4, 3, 16)   # q
-    asm.fmls_2d(3, 4, 7)       # r -= alpha * q
-    asm.str_q_post(3, 1, 16)
+    asm.ldp_q(16, 17, 1, 0)        # r0, r1
+    asm.ldp_q_post(18, 19, 3, 32)  # q0, q1
+    asm.fmls_2d(16, 18, 7)         # r0 -= alpha * q0
+    asm.fmls_2d(17, 19, 7)         # r1 -= alpha * q1
+    asm.stp_q_post(16, 17, 1, 32)
 
-    asm.ldr_q_post(5, 4, 16)   # w
-    asm.fmul_2d(6, 5, 3)       # w * r
-    asm.fmla_2d(0, 6, 3)       # acc += w * r * r
+    asm.ldp_q_post(20, 21, 4, 32)  # w0, w1
+    asm.fmul_2d(20, 20, 16)        # w0 * r0
+    asm.fmul_2d(21, 21, 17)        # w1 * r1
+    asm.fmla_2d(0, 20, 16)         # acc0 += w0 * r0^2
+    asm.fmla_2d(1, 21, 17)         # acc1 += w1 * r1^2
 
     asm.subs_imm(9, 9, 1)
-    asm.b_cond("ne", "_caw_l2")
+    asm.b_cond("ne", "_caw_l4")
+    asm.fadd_2d(0, 0, 1)
+
+    asm.label("_caw_rem2")
+    asm.movz(10, 2)
+    asm.and_reg(9, 5, 10)
+    asm.cbz(9, "_caw_hsum")
+    asm.ldr_q(2, 0, 0)
+    asm.ldr_q_post(4, 2, 16)
+    asm.fmla_2d(2, 4, 7)
+    asm.str_q_post(2, 0, 16)
+    asm.ldr_q(3, 1, 0)
+    asm.ldr_q_post(5, 3, 16)
+    asm.fmls_2d(3, 5, 7)
+    asm.str_q_post(3, 1, 16)
+    asm.ldr_q_post(6, 4, 16)
+    asm.fmul_2d(6, 6, 3)
+    asm.fmla_2d(0, 6, 3)
 
     asm.label("_caw_hsum")
     asm.faddp_d(0, 0)
@@ -2089,14 +2233,11 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     asm.lsr_imm(9, 2, 2)
     asm.cbz(9, "_cpu_rem2")
     asm.label("_cpu_l4")
-    asm.ldr_q(1, 0, 0)
-    asm.ldr_q(2, 0, 16)
-    asm.ldr_q_post(3, 1, 16)
-    asm.ldr_q_post(4, 1, 16)
+    asm.ldp_q(1, 2, 0, 0)
+    asm.ldp_q_post(3, 4, 1, 32)
     asm.fmla_2d(3, 1, 7)
     asm.fmla_2d(4, 2, 7)
-    asm.str_q_post(3, 0, 16)
-    asm.str_q_post(4, 0, 16)
+    asm.stp_q_post(3, 4, 0, 32)
     asm.subs_imm(9, 9, 1)
     asm.b_cond("ne", "_cpu_l4")
 
@@ -2125,21 +2266,17 @@ def _emit_subroutines(asm: Arm64Asm) -> None:
     # Dual-accumulator 4-wide NEON weighted dot product sum_i w[i]*a[i]*b[i]
     # ------------------------------------------------------------------
     asm.label("_wdot_neon")
-    asm.eor_v16b(0, 0, 0)
-    asm.eor_v16b(1, 1, 1)
+    asm.movi_2d_zero(0)
+    asm.movi_2d_zero(1)
     asm.lsr_imm(9, 3, 2)
     asm.cbz(9, "_wd_rem2")
     asm.label("_wd_l4")
-    asm.ldr_q_post(2, 0, 16)
-    asm.ldr_q_post(3, 1, 16)
-    asm.ldr_q_post(4, 2, 16)
+    asm.ldp_q_post(2, 5, 0, 32)
+    asm.ldp_q_post(3, 6, 1, 32)
+    asm.ldp_q_post(4, 7, 2, 32)
     asm.fmul_2d(2, 2, 3)
-    asm.fmla_2d(0, 2, 4)
-
-    asm.ldr_q_post(5, 0, 16)
-    asm.ldr_q_post(6, 1, 16)
-    asm.ldr_q_post(7, 2, 16)
     asm.fmul_2d(5, 5, 6)
+    asm.fmla_2d(0, 2, 4)
     asm.fmla_2d(1, 5, 7)
 
     asm.subs_imm(9, 9, 1)
